@@ -1,46 +1,53 @@
-{{/*
-_helpers.tpl - named templates shared by every file in templates/.
-Files whose names begin with "_" are never rendered as objects.
-*/}}
+# =============================================================================
+# File        : charts/tasktracker/templates/_helpers.tpl
+# Assignment  : DSO202 Assignment 4 (from Assignment 3, adjusted in Task 1)
+# Descriptor  : Unit III 3.2 - Helm named templates
+# Purpose     : Named templates shared by every file in templates/. Files whose
+#               names begin with "_" are never rendered as objects.
+# =============================================================================
 
-{{/* task-tracker.name: the chart name, at most 63 characters. */}}
-{{- define "task-tracker.name" -}}
+{{/* tasktracker.name: the chart name, at most 63 characters. */}}
+{{- define "tasktracker.name" -}}
 {{- .Chart.Name | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
-{{/* task-tracker.chart: "<name>-<version>", for the helm.sh/chart label. */}}
-{{- define "task-tracker.chart" -}}
+{{/* tasktracker.chart: "<name>-<version>", for the helm.sh/chart label. */}}
+{{- define "tasktracker.chart" -}}
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/*
-task-tracker.environment: the environment name.
-"required" stops rendering with this message when it is empty,
-so no object can be produced without choosing dev or prod.
+tasktracker.environment: the environment name. "required" stops rendering
+when it is empty, so no object is produced without choosing an environment.
 */}}
-{{- define "task-tracker.environment" -}}
-{{- required "environment must be set (dev or prod), use -f environments/<env>.yaml" .Values.environment }}
+{{- define "tasktracker.environment" -}}
+{{- required "environment must be set (dev or staging), use environments/<env>/values.yaml" .Values.environment }}
 {{- end }}
 
 {{/*
-task-tracker.selectorLabels: the small, stable set that Services and
-Deployments select on. Keeps the Assignment 1 "app" label, plus the
-release name so two releases never select each other's Pods.
-Each template adds its own "tier" label after this.
-These must never change after install, because
-Deployment.spec.selector is immutable.
+tasktracker.existingSecret: chart contract C3. The name of the Secret that
+holds the database credentials. The chart never renders that Secret itself.
 */}}
-{{- define "task-tracker.selectorLabels" -}}
+{{- define "tasktracker.existingSecret" -}}
+{{- required "existingSecret must be set, use environments/<env>/values.yaml" .Values.existingSecret }}
+{{- end }}
+
+{{/*
+tasktracker.selectorLabels: the small, stable set that Services and
+Deployments select on. Each template adds its own "tier" label after this.
+These must never change, because Deployment.spec.selector is immutable.
+*/}}
+{{- define "tasktracker.selectorLabels" -}}
 app: task-tracker
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
-{{/* task-tracker.labels: the full label set for every object. */}}
-{{- define "task-tracker.labels" -}}
-helm.sh/chart: {{ include "task-tracker.chart" . }}
-{{ include "task-tracker.selectorLabels" . }}
-app.kubernetes.io/name: {{ include "task-tracker.name" . }}
+{{/* tasktracker.labels: the full label set for every object. */}}
+{{- define "tasktracker.labels" -}}
+helm.sh/chart: {{ include "tasktracker.chart" . }}
+{{ include "tasktracker.selectorLabels" . }}
+app.kubernetes.io/name: {{ include "tasktracker.name" . }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
-dso202/environment: {{ include "task-tracker.environment" . | quote }}
+dso202/environment: {{ include "tasktracker.environment" . | quote }}
 {{- end }}

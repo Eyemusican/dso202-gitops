@@ -1,10 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "task-tracker values",
+  "title": "tasktracker values (DSO202 Assignment 4, from Assignment 3)",
   "type": "object",
-  "required": ["environment", "config", "secret", "database", "backend", "frontend", "quota", "limitRange"],
+  "required": ["environment", "existingSecret", "config", "database", "backend", "frontend"],
   "properties": {
-    "environment": { "enum": ["", "dev", "prod"] },
+    "environment": { "enum": ["", "dev", "staging"] },
+    "existingSecret": { "type": "string" },
     "config": {
       "type": "object",
       "required": ["dbName", "dbPort", "appPort", "corsOrigin", "backendUrl"],
@@ -16,51 +17,44 @@
         "backendUrl": { "type": "string", "pattern": "^https?://" }
       }
     },
-    "secret": {
-      "type": "object",
-      "required": ["dbUser", "dbPassword"],
-      "properties": {
-        "dbUser": { "type": "string", "minLength": 1 },
-        "dbPassword": { "type": "string", "minLength": 8 }
-      }
-    },
     "database": {
       "type": "object",
-      "required": ["image", "storage", "resources"],
+      "required": ["image", "storage", "extraEnv", "resources"],
       "properties": {
         "image": { "$ref": "#/$defs/image" },
         "storage": { "type": "string", "pattern": "^[0-9]+(Mi|Gi)$" },
-        "resources": { "type": "object" }
+        "extraEnv": { "$ref": "#/$defs/env" },
+        "resources": { "$ref": "#/$defs/resources" }
       }
     },
     "backend": {
       "type": "object",
-      "required": ["replicaCount", "image", "resources"],
+      "required": ["replicaCount", "image", "extraEnv", "resources"],
       "properties": {
         "replicaCount": { "type": "integer", "minimum": 1, "maximum": 5 },
         "image": { "$ref": "#/$defs/image" },
-        "resources": { "type": "object" }
+        "extraEnv": { "$ref": "#/$defs/env" },
+        "resources": { "$ref": "#/$defs/resources" }
       }
     },
     "frontend": {
       "type": "object",
-      "required": ["replicaCount", "image", "resources", "service"],
+      "required": ["replicaCount", "image", "extraEnv", "resources", "service"],
       "properties": {
         "replicaCount": { "type": "integer", "minimum": 1, "maximum": 5 },
         "image": { "$ref": "#/$defs/image" },
-        "resources": { "type": "object" },
+        "extraEnv": { "$ref": "#/$defs/env" },
+        "resources": { "$ref": "#/$defs/resources" },
         "service": {
           "type": "object",
-          "required": ["type"],
+          "required": ["type", "nodePort"],
           "properties": {
-            "type": { "enum": ["NodePort", "ClusterIP"] },
-            "nodePort": { "type": ["integer", "null"], "minimum": 30000, "maximum": 32767 }
+            "type": { "const": "NodePort" },
+            "nodePort": { "type": "integer", "minimum": 30000, "maximum": 32767 }
           }
         }
       }
-    },
-    "quota": { "type": "object" },
-    "limitRange": { "type": "object" }
+    }
   },
   "$defs": {
     "image": {
@@ -69,8 +63,20 @@
       "properties": {
         "repository": { "type": "string", "minLength": 1 },
         "tag": { "type": "string" },
-        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+        "pullPolicy": { "enum": ["IfNotPresent", "Never"] }
       }
+    },
+    "env": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": { "name": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "required": ["requests", "limits"]
     }
   }
 }

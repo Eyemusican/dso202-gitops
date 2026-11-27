@@ -1,12 +1,22 @@
-# values.yaml - default configuration of the task-tracker chart.
-# Every key can be overridden with -f <file> or --set <key>=<value>.
-# The defaults reproduce the Assignment 1 manifests exactly.
+# =============================================================================
+# File        : charts/tasktracker/values.yaml
+# Assignment  : DSO202 Assignment 4 (from Assignment 3, adjusted in Task 1)
+# Descriptor  : Unit III 3.2 - Helm values; chart contract C1, C2, C3, C7, C10
+# Purpose     : Defaults only. Everything that differs between dev and staging
+#               lives in environments/<env>/values.yaml.
+# =============================================================================
 
-# Environment name. No default on purpose: the chart refuses to render
-# until one is chosen (enforced with "required" in _helpers.tpl).
+# Environment name. No default on purpose: the chart refuses to render until
+# one is chosen (enforced with "required" in _helpers.tpl).
 environment: ""
 
-# Application settings. Rendered into the task-tracker-config ConfigMap.
+# C3: the chart never renders a Secret. Pods read the database credentials
+# from an existing Secret with this name. The Secret is created by the Sealed
+# Secrets controller from platform/<env>/tasktracker-credentials.sealed.yaml.
+# No default on purpose: rendering fails until the name is set.
+existingSecret: ""
+
+# Application settings, rendered into the task-tracker-config ConfigMap.
 # ConfigMap data must be strings, so the ports are quoted.
 config:
   dbName: taskdb
@@ -15,21 +25,18 @@ config:
   corsOrigin: "*"
   backendUrl: "http://backend-svc:8080"
 
-# Database credentials. Rendered into the task-tracker-secret Secret.
-# Class dummy values only: Helm stores every value in its release
-# record, so real passwords must never be passed this way.
-secret:
-  dbUser: taskuser
-  dbPassword: taskpass123
-
+# C1: image repository and tag are values for each tier. An empty tag means
+# "use .Chart.AppVersion". C2: extraEnv is a list of extra environment
+# variables for that tier, so adding one variable is a values change only.
+# C7: every container declares requests and limits.
 database:
   image:
     repository: sarojsanyasi/dso202-db
-    # Empty tag means "use .Chart.AppVersion" (see the templates).
     tag: ""
     pullPolicy: IfNotPresent
   # Size of the PersistentVolumeClaim that holds the PostgreSQL data.
   storage: 1Gi
+  extraEnv: []
   resources:
     requests:
       cpu: 100m
@@ -44,6 +51,7 @@ backend:
     repository: sarojsanyasi/dso202-backend
     tag: ""
     pullPolicy: IfNotPresent
+  extraEnv: []
   resources:
     requests:
       cpu: 100m
@@ -58,6 +66,7 @@ frontend:
     repository: sarojsanyasi/dso202-frontend
     tag: ""
     pullPolicy: IfNotPresent
+  extraEnv: []
   resources:
     requests:
       cpu: 50m
@@ -65,33 +74,7 @@ frontend:
     limits:
       cpu: 200m
       memory: 128Mi
+  # C10: NodePort, with the port number as a value (30080 dev, 30081 staging).
   service:
-    # NodePort or ClusterIP.
     type: NodePort
-    # Used only when type is NodePort. Must be in 30000 to 32767.
     nodePort: 30080
-
-# Namespace ResourceQuota (Assignment 1 Task 6).
-quota:
-  pods: "6"
-  requests:
-    cpu: 750m
-    memory: 768Mi
-  limits:
-    cpu: 1500m
-    memory: 1536Mi
-
-# Per container LimitRange (Assignment 1 Task 6).
-limitRange:
-  default:
-    cpu: 200m
-    memory: 256Mi
-  defaultRequest:
-    cpu: 100m
-    memory: 128Mi
-  max:
-    cpu: 500m
-    memory: 512Mi
-  min:
-    cpu: 50m
-    memory: 64Mi
