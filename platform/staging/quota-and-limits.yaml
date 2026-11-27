@@ -1,0 +1,47 @@
+# =============================================================================
+# File        : platform/staging/quota-and-limits.yaml
+# Assignment  : DSO202 Assignment 4
+# Descriptor  : Unit I 1.5.3 - resource quotas and limit ranges
+# Purpose     : The Assignment 2 ResourceQuota and LimitRange, copied with the
+#               namespace changed to dso202-staging. Every container in this
+#               namespace must declare requests and limits (chart contract C7).
+# =============================================================================
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: task-tracker-quota
+  namespace: dso202-staging
+spec:
+  hard:
+    pods: "6"
+    requests.cpu: "750m"
+    requests.memory: 768Mi
+    # Raised from 1500m in Assignment 1. Converting the database to a
+    # StatefulSet with 3 replicas increased steady-state CPU limit usage
+    # from 300m (1 replica) to 900m (3 replicas), leaving only 100m of
+    # headroom, not enough for a second frontend pod during a rolling
+    # update. Raised to 1800m to restore real headroom above the new
+    # steady-state total of 1400m.
+    limits.cpu: "1800m"
+    limits.memory: 1536Mi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: task-tracker-limits
+  namespace: dso202-staging
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 200m
+        memory: 256Mi
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+      max:
+        cpu: 500m
+        memory: 512Mi
+      min:
+        cpu: 50m
+        memory: 64Mi
