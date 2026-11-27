@@ -1,0 +1,44 @@
+# =============================================================================
+# File        : platform/dev/rbac.yaml
+# Assignment  : DSO202 Assignment 4
+# Descriptor  : Unit II 2.3 - RBAC (Role and RoleBinding)
+# Purpose     : Read only access to the Task Tracker in dso202-dev for the
+#               dso202-developers group: view Pods, their logs, Services,
+#               ConfigMaps and Deployments, and nothing else. No create,
+#               update or delete, and no access to Secrets.
+# Note        : Section 7 expects this file "from Assignment 2". I did not do
+#               the optional RBAC part in Assignment 2, so I wrote it here.
+#               It belongs to the platform layer: the dso202 project cannot
+#               deploy a Role or RoleBinding (chart contract C8).
+# =============================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tasktracker-viewer
+  namespace: dso202-dev
+rules:
+  # Core API group: Pods (and their logs), Services and ConfigMaps.
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "services", "configmaps"]
+    verbs: ["get", "list", "watch"]
+  # apps API group: the three Deployments.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tasktracker-viewer-binding
+  namespace: dso202-dev
+subjects:
+  # A group name as it would come from the identity provider. Kubernetes does
+  # not store users or groups itself; the binding applies to anyone who signs
+  # in with this group.
+  - kind: Group
+    name: dso202-developers
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: tasktracker-viewer
+  apiGroup: rbac.authorization.k8s.io
