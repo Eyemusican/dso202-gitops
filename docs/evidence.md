@@ -501,3 +501,121 @@ argocd-server: v3.5.6
 The `argocd-cm` patch from Listing 4 is live (60 second polling, 10 second jitter, `reviewer` account), and the CLI and the server are both `v3.5.6`, as pinned in section 3.1.
 
 ![Settings and version](screenshots/task2-06-settings-version.png)
+
+---
+
+## Task 3: AppProjects and the Root Application
+
+### 3.1 Whitelist check (Task 3, step 1)
+
+I compared the kinds the chart renders (Task 1, section 1.5) and the smoke test Job from Task 5 with the whitelist in Listing 8:
+
+| Kind | Rendered by the chart | In Listing 8 | What I did |
+| --- | --- | --- | --- |
+| Deployment | yes | yes | kept |
+| Service | yes | yes | kept |
+| ConfigMap | yes | yes | kept |
+| Job | yes (smoke test hook, Task 5) | yes | kept |
+| PersistentVolumeClaim | yes (`db-pvc`) | no | added, with a one line comment |
+| StatefulSet | no | yes | removed |
+| ServiceAccount | no | yes | removed |
+
+The brief says the whitelist must name exactly the kinds the chart renders, so I added PersistentVolumeClaim (my Assignment 3 chart runs PostgreSQL as a Deployment with a separate PVC) and removed StatefulSet and ServiceAccount, which this chart never renders. Namespace, ResourceQuota, LimitRange, Role, RoleBinding and SealedSecret are not in the list, as the brief requires.
+
+### 3.2 Bootstrap files (Task 3, steps 2 and 3)
+
+I created `bootstrap/root/platform-project.yaml` (Listing 6), `bootstrap/root/root-app.yaml` (Listing 7) and `argocd/projects/dso202.yaml` (Listing 8 with the whitelist above), with `<github-username>` replaced by `Eyemusican`. The repository URL is written as `https://github.com/Eyemusican/dso202-gitops.git` in all three. I committed and pushed to `main` first, because the root reads `argocd/` from GitHub.
+
+### 3.3 Applying the bootstrap layer (Task 3, step 4)
+
+```bash
+kubectl apply -f bootstrap/root
+```
+
+```text
+appproject.argoproj.io/platform created
+Warning: metadata.finalizers: "resources-finalizer.argocd.argoproj.io": prefer a domain-qualified finalizer name including a path (/) to avoid accidental conflicts with other finalizer writers
+application.argoproj.io/root created
+```
+
+The warning is only a naming suggestion from Kubernetes for finalizers without a `/`. The finalizer name is the one Argo CD itself uses, so I left Listing 7 unchanged. This was the last AppProject or Application I created by hand.
+
+![Apply root](screenshots/task3-01-apply-root.png)
+
+### 3.4 Result (Task 3, step 5)
+
+```bash
+kubectl get appproject,application -n argocd
+argocd app get root
+argocd proj get dso202
+```
+
+```text
+NAME                              AGE
+appproject.argoproj.io/default    8m28s
+appproject.argoproj.io/dso202     32s
+appproject.argoproj.io/platform   38s
+
+NAME                           SYNC STATUS   HEALTH STATUS
+application.argoproj.io/root   Synced        Healthy
+Name:               argocd/root
+Project:            platform
+Server:             https://kubernetes.default.svc
+Namespace:          argocd
+URL:                https://localhost:8080/applications/root
+Source:
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           main
+  Path:             argocd
+SyncWindow:         Sync Allowed
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (7041034)
+Health Status:      Healthy
+
+GROUP        KIND        NAMESPACE  NAME    STATUS  HEALTH  HOOK  MESSAGE
+argoproj.io  AppProject  argocd     dso202  Synced                appproject.argoproj.io/dso202 created
+Name:                        dso202
+Description:                 Task Tracker workloads for the dev and staging environments
+Destinations:                https://kubernetes.default.svc,dso202-dev
+                             https://kubernetes.default.svc,dso202-staging
+Repositories:                https://github.com/Eyemusican/dso202-gitops.git
+Source Namespaces:           <none>
+Scoped Repositories:         <none>
+Allowed Cluster Resources:   <none>
+Scoped Clusters:             <none>
+Denied Namespaced Resources: <none>
+Signature keys:              <none>
+Orphaned Resources:          disabled
+```
+
+The three AppProjects `default`, `platform` and `dso202` exist, and `root` is `Synced` and `Healthy` at my latest commit `7041034`. The `dso202` project appears in the resource list of `root` with the message `appproject.argoproj.io/dso202 created`, which shows it was created by the root from Git and not by me. The project only allows my repository, only the `dso202-dev` and `dso202-staging` namespaces, and no cluster scoped kinds.
+
+![Root synced and healthy](screenshots/task3-02-root-synced.png)
+
+![Root resource tree](screenshots/task3-03-root-tree-ui.png)
+
+### 3.5 Final whitelist in the cluster
+
+```bash
+kubectl get appproject dso202 -n argocd -o jsonpath='{range .spec.namespaceResourceWhitelist[*]}{.group}{"/"}{.kind}{"\n"}{end}'
+```
+
+```text
+apps/Deployment
+/Service
+/ConfigMap
+/PersistentVolumeClaim
+batch/Job
+```
+
+An empty group means the core API group (`v1`).
+
+![Whitelist](screenshots/task3-04-whitelist.png)
+
+### 3.6 Q1
+
+**Why is the `platform` project applied by hand while `dso202` is created by the root Application, and which risk arises if `dso202` is allowed to deploy into the `argocd` namespace?**
+
+The root Application belongs to the `platform` project, and Argo CD will not create an Application whose project does not exist yet. So `platform` has to be there before the root, which means the root cannot create it, and a person has to apply it once during bootstrap. It is also the administrator level project (every cluster scoped kind, and the only one allowed to target `argocd`), so it is safer that it can only be changed on purpose by a person, and not by any merge to `main`. The `dso202` project is an ordinary workload boundary, so it is just a file in `argocd/projects/` that the root creates in wave `-3`, and every change to it goes through Git like everything else.
+
+If `dso202` could deploy into the `argocd` namespace, the chart could include an Application or AppProject object, because those objects live in `argocd`. A single commit to the chart could then create an Application in the `platform` project, or a new project that allows every kind and every namespace. The workload project would escape its own limits and get administrator rights over the whole cluster, which is why the Argo CD documentation treats write access to the `argocd` namespace as administrator capability.
