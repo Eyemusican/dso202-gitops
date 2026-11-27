@@ -1,18 +1,24 @@
-{{- /*
-db-service.yaml - headless Service (no cluster IP) so the backend reaches
-PostgreSQL by the DNS name db-svc, as in Assignment 1.
-*/}}
+# =============================================================================
+# File        : charts/tasktracker/templates/db-service.yaml
+# Assignment  : DSO202 Assignment 4 (from Assignment 3)
+# Descriptor  : Unit I 1.4 - Services; chart contract C5
+# Purpose     : Headless Service (no cluster IP), so the backend reaches
+#               PostgreSQL by the DNS name db-svc, as in Assignment 1.
+# =============================================================================
 apiVersion: v1
 kind: Service
 metadata:
   name: db-svc
   labels:
-    {{- include "task-tracker.labels" . | nindent 4 }}
+    {{- include "tasktracker.labels" . | nindent 4 }}
     tier: database
+  annotations:
+    # C5: the database tier is wave 0.
+    argocd.argoproj.io/sync-wave: "0"
 spec:
   clusterIP: None
   selector:
-    {{- include "task-tracker.selectorLabels" . | nindent 4 }}
+    {{- include "tasktracker.selectorLabels" . | nindent 4 }}
     tier: database
   ports:
     - port: 5432

@@ -1,14 +1,19 @@
-{{- /*
-configmap.yaml - Assignment 1 task-tracker-config, built from .Values.config.
-One value (config.dbName) feeds both DB_NAME and POSTGRES_DB, so the
-backend and the database can never disagree about the database name.
-*/}}
+# =============================================================================
+# File        : charts/tasktracker/templates/configmap.yaml
+# Assignment  : DSO202 Assignment 4 (from Assignment 3)
+# Descriptor  : Unit I 1.5 - ConfigMaps; chart contract C2
+# Purpose     : The task-tracker-config ConfigMap, built from .Values.config.
+#               One value (config.dbName) feeds both DB_NAME and POSTGRES_DB,
+#               so the backend and the database always agree on the name.
+#               No sync-wave annotation: the default wave is 0, the same wave
+#               as the database that reads it.
+# =============================================================================
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: task-tracker-config
   labels:
-    {{- include "task-tracker.labels" . | nindent 4 }}
+    {{- include "tasktracker.labels" . | nindent 4 }}
 data:
   DB_HOST: "db-svc"
   DB_PORT: {{ .Values.config.dbPort | quote }}

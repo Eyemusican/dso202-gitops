@@ -1,36 +1,42 @@
-{{- /*
-db-deployment.yaml - one PostgreSQL Pod using the db-pvc volume.
-Recreate stops the old Pod before starting a new one, because two
-PostgreSQL servers must never share one data directory.
-The checksum annotations hash the rendered ConfigMap and Secret, so a
-config change alters the Pod template and triggers a rollout.
-*/}}
+# =============================================================================
+# File        : charts/tasktracker/templates/db-deployment.yaml
+# Assignment  : DSO202 Assignment 4 (from Assignment 3, adjusted in Task 1)
+# Descriptor  : Unit I 1.3 - Deployments; chart contract C1 to C5, C7
+# Purpose     : One PostgreSQL Pod using the db-pvc volume. Recreate stops the
+#               old Pod before starting a new one, because two PostgreSQL
+#               servers must never share one data directory.
+# =============================================================================
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: db-deployment
   labels:
-    {{- include "task-tracker.labels" . | nindent 4 }}
+    {{- include "tasktracker.labels" . | nindent 4 }}
     tier: database
+  annotations:
+    # C5: wave 0. Argo CD waits for the database to be Healthy (its readiness
+    # probe passing) before it applies wave 1, the backend.
+    argocd.argoproj.io/sync-wave: "0"
 spec:
   replicas: 1
   strategy:
     type: Recreate
   selector:
     matchLabels:
-      {{- include "task-tracker.selectorLabels" . | nindent 6 }}
+      {{- include "tasktracker.selectorLabels" . | nindent 6 }}
       tier: database
   template:
     metadata:
       labels:
-        {{- include "task-tracker.labels" . | nindent 8 }}
+        {{- include "tasktracker.labels" . | nindent 8 }}
         tier: database
       annotations:
+        # A config change alters the Pod template and triggers a rollout.
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
       containers:
         - name: db
+          # C1: repository and tag both come from values.
           image: "{{ .Values.database.image.repository }}:{{ .Values.database.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.database.image.pullPolicy }}
           ports:
@@ -41,19 +47,34 @@ spec:
                 configMapKeyRef:
                   name: task-tracker-config
                   key: POSTGRES_DB
+            # C3: credentials come from the existing Secret named in values.
             - name: POSTGRES_USER
               valueFrom:
                 secretKeyRef:
-                  name: task-tracker-secret
+                  name: {{ include "tasktracker.existingSecret" . }}
                   key: POSTGRES_USER
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: task-tracker-secret
+                  name: {{ include "tasktracker.existingSecret" . }}
                   key: POSTGRES_PASSWORD
+            # C2: extra variables for this tier, from values only.
+            {{- with .Values.database.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # C4: ready only when PostgreSQL accepts connections over TCP.
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER"
+            initialDelaySeconds: 5
+            periodSeconds: 5
           volumeMounts:
             - name: db-storage
               mountPath: /var/lib/postgresql/data
+          # C7: requests and limits, required by the namespace ResourceQuota.
           resources:
             {{- toYaml .Values.database.resources | nindent 12 }}
       volumes:

@@ -1,13 +1,19 @@
-{{- /*
-db-pvc.yaml - storage for PostgreSQL data, so data survives Pod restarts.
-*/}}
+# =============================================================================
+# File        : charts/tasktracker/templates/db-pvc.yaml
+# Assignment  : DSO202 Assignment 4 (from Assignment 3)
+# Descriptor  : Unit II 2.1 - persistent storage; chart contract C5
+# Purpose     : Storage for the PostgreSQL data, so data survives Pod restarts.
+# =============================================================================
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: db-pvc
   labels:
-    {{- include "task-tracker.labels" . | nindent 4 }}
+    {{- include "tasktracker.labels" . | nindent 4 }}
     tier: database
+  annotations:
+    # C5: the database tier is wave 0.
+    argocd.argoproj.io/sync-wave: "0"
 spec:
   accessModes:
     - ReadWriteOnce
