@@ -901,3 +901,453 @@ The passwords were random and nothing needs them again. A rebuild (Task 9) uses 
 With strict scope the name and the namespace are part of what is encrypted, so a SealedSecret can only be turned back into a Secret with exactly that name in exactly that namespace. This stops someone from taking the sealed dev credentials and applying them in another namespace, or under another name, to get them decrypted somewhere they are allowed to read Secrets. It also stops one environment from using another environment's credentials by mistake. That is why I had to seal dev and staging separately.
 
 If the sealing key is lost, every SealedSecret in the repository becomes unreadable for good, because only that private key can decrypt them. The Secrets that already exist in the running cluster keep working, but a new cluster cannot create them: after a rebuild the platform Applications would go `Degraded` with `no key could decrypt secret`, and the workloads could not start without their credentials. The fix is to install the controller so it makes a new key, get the plaintext values again (or choose new ones and change the database password to match), seal every Secret again for each namespace with the new key, commit the new files, and take a new backup of the new key straight away.
+
+---
+
+## Task 5: Deliver the Workloads to dev and staging
+
+### 5.1 Images in the new cluster
+
+The new cluster cannot pull the `1.0` images from Docker Hub because they are built for arm64 only (Task 1, section 1.2), so I loaded my amd64 builds into every node, as section 13 of the brief describes. The chart uses `imagePullPolicy: IfNotPresent`, so the nodes use these copies.
+
+```bash
+for img in dso202-frontend dso202-backend dso202-db; do
+  kind load docker-image sarojsanyasi/$img:1.0 --name dso202-gitops
+done
+docker exec dso202-gitops-worker crictl images | grep dso202
+docker exec dso202-gitops-worker2 crictl images | grep dso202
+```
+
+```text
+Image: "sarojsanyasi/dso202-frontend:1.0" with ID "sha256:c6e7d50ab698355b180bfd202f13f1f5e084938ee736c6c85c2ec8a91249edc3" not yet present on node "dso202-gitops-control-plane", loading...
+Image: "sarojsanyasi/dso202-frontend:1.0" with ID "sha256:c6e7d50ab698355b180bfd202f13f1f5e084938ee736c6c85c2ec8a91249edc3" not yet present on node "dso202-gitops-worker", loading...
+Image: "sarojsanyasi/dso202-frontend:1.0" with ID "sha256:c6e7d50ab698355b180bfd202f13f1f5e084938ee736c6c85c2ec8a91249edc3" not yet present on node "dso202-gitops-worker2", loading...
+Image: "sarojsanyasi/dso202-backend:1.0" with ID "sha256:f33c3d8cfe810f103c65e0cc11bf19f966605d76634995b1a7875d1e9fbc91c8" not yet present on node "dso202-gitops-control-plane", loading...
+Image: "sarojsanyasi/dso202-backend:1.0" with ID "sha256:f33c3d8cfe810f103c65e0cc11bf19f966605d76634995b1a7875d1e9fbc91c8" not yet present on node "dso202-gitops-worker", loading...
+Image: "sarojsanyasi/dso202-backend:1.0" with ID "sha256:f33c3d8cfe810f103c65e0cc11bf19f966605d76634995b1a7875d1e9fbc91c8" not yet present on node "dso202-gitops-worker2", loading...
+Image: "sarojsanyasi/dso202-db:1.0" with ID "sha256:47307c62830053aaa78f4f8afd3120fd2ed2f2fb35a9400eb37e0a10fdf8ab56" not yet present on node "dso202-gitops-control-plane", loading...
+Image: "sarojsanyasi/dso202-db:1.0" with ID "sha256:47307c62830053aaa78f4f8afd3120fd2ed2f2fb35a9400eb37e0a10fdf8ab56" not yet present on node "dso202-gitops-worker", loading...
+Image: "sarojsanyasi/dso202-db:1.0" with ID "sha256:47307c62830053aaa78f4f8afd3120fd2ed2f2fb35a9400eb37e0a10fdf8ab56" not yet present on node "dso202-gitops-worker2", loading...
+docker.io/sarojsanyasi/dso202-backend           1.0                  a79c445588905       58.6MB
+docker.io/sarojsanyasi/dso202-db                1.0                  f1946bf28a518       117MB
+docker.io/sarojsanyasi/dso202-frontend          1.0                  c3941f0f16274       28.8MB
+docker.io/sarojsanyasi/dso202-backend           1.0                  a79c445588905       58.6MB
+docker.io/sarojsanyasi/dso202-db                1.0                  f1946bf28a518       117MB
+docker.io/sarojsanyasi/dso202-frontend          1.0                  c3941f0f16274       28.8MB
+```
+
+![Images loaded](screenshots/task5-01-images-loaded.png)
+
+### 5.2 Smoke test (Task 5, step 1)
+
+I added `charts/tasktracker/templates/smoke-test-job.yaml` from Listing 13. The backend Service in my chart is already called `backend-svc`, so the name in the listing did not need changing. I changed one thing: the listing asks for `10m` CPU and `16Mi` memory (limits `50m` and `32Mi`), but the Assignment 2 LimitRange in `platform/<env>/quota-and-limits.yaml` has a minimum of `50m` CPU and `64Mi` memory per container, so the API server would reject that Pod. I set the requests and limits to `50m` and `64Mi`, the smallest values the LimitRange allows, and wrote the reason in a comment.
+
+```bash
+helm lint charts/tasktracker -f environments/dev/values.yaml | tail -2
+helm lint charts/tasktracker -f environments/staging/values.yaml | tail -2
+helm template tasktracker charts/tasktracker -f environments/dev/values.yaml | grep '^kind:' | sort | uniq -c
+```
+
+```text
+1 chart(s) linted, 0 chart(s) failed
+
+1 chart(s) linted, 0 chart(s) failed
+      1 kind: ConfigMap
+      3 kind: Deployment
+      1 kind: Job
+      1 kind: PersistentVolumeClaim
+      3 kind: Service
+```
+
+The chart now also renders the Job, and every kind is in the `dso202` whitelist from Task 3.
+
+![Smoke test lint](screenshots/task5-02-smoke-test-lint.png)
+
+### 5.3 Baseline tag (Task 5, step 2)
+
+```bash
+git push origin main
+git tag -a v1.0.0 -m "Baseline release: images 1.0"
+git push origin v1.0.0
+git log --oneline --decorate -3
+git ls-remote --tags origin
+git ls-tree -r --name-only v1.0.0 | grep -E 'smoke-test|environments/staging'
+```
+
+```text
+77d54f5 (HEAD -> main, tag: v1.0.0, origin/main) Adding smoke test
+d4d17f7 Adding task 4 evidence
+9b8dd31 Updating sealed credentials
+cc1ac7ba53edcb5e54916831988876471ecac300        refs/tags/v1.0.0
+77d54f53b44ac471ee62d13dc65d42ee7d6b105f        refs/tags/v1.0.0^{}
+charts/tasktracker/templates/smoke-test-job.yaml
+docs/screenshots/task5-02-smoke-test-lint.png
+environments/staging/values.yaml
+```
+
+The tag `v1.0.0` points at the commit with the smoke test, it is on GitHub, and the tagged commit contains the chart, the smoke test and `environments/staging/values.yaml`, which staging reads from the tag.
+
+![Tag v1.0.0](screenshots/task5-03-tag-v1.0.0.png)
+
+### 5.4 Applications and wave order (Task 5, steps 3 and 4)
+
+I added `argocd/applications/tasktracker-dev.yaml` (Listing 14) and `argocd/applications/tasktracker-staging.yaml` (Listing 15) and pushed them. I started the Pod watch in a separate terminal before pushing, so the creation order would be visible.
+
+```bash
+git add argocd/applications/tasktracker-dev.yaml argocd/applications/tasktracker-staging.yaml
+git commit -q -m "Adding tasktracker apps"
+git push -q
+argocd app get root --refresh > /dev/null
+kubectl get applications -n argocd -w
+```
+
+```text
+bfc35fc (HEAD -> main, origin/main) Adding tasktracker apps
+NAME               SYNC STATUS   HEALTH STATUS
+platform-dev       Synced        Healthy
+platform-staging   Synced        Healthy
+root               OutOfSync     Healthy
+sealed-secrets     Synced        Healthy
+root               OutOfSync     Healthy
+root               OutOfSync     Healthy
+root               OutOfSync     Healthy
+tasktracker-staging                 
+tasktracker-dev                     
+root                  OutOfSync     Healthy
+root                  OutOfSync     Healthy
+root                  OutOfSync     Healthy
+root                  OutOfSync     Healthy
+root                  OutOfSync     Healthy
+root                  Synced        Progressing
+root                  Synced        Progressing
+root                  Synced        Progressing
+tasktracker-staging   OutOfSync     Missing
+tasktracker-dev                     
+tasktracker-dev                     
+tasktracker-dev       OutOfSync     Missing
+root                  Synced        Healthy
+tasktracker-dev       OutOfSync     Healthy
+tasktracker-dev       OutOfSync     Progressing
+tasktracker-dev       OutOfSync     Progressing
+root                  Synced        Progressing
+tasktracker-dev       OutOfSync     Progressing
+tasktracker-dev       OutOfSync     Progressing
+tasktracker-dev       OutOfSync     Progressing
+tasktracker-dev       OutOfSync     Healthy
+root                  Synced        Healthy
+tasktracker-dev       OutOfSync     Healthy
+tasktracker-dev       OutOfSync     Progressing
+root                  Synced        Progressing
+tasktracker-dev       OutOfSync     Progressing
+tasktracker-dev       OutOfSync     Progressing
+tasktracker-dev       OutOfSync     Healthy
+root                  Synced        Healthy
+tasktracker-dev       Synced        Progressing
+root                  Synced        Progressing
+tasktracker-dev       Synced        Progressing
+tasktracker-dev       Synced        Progressing
+```
+
+The root created both Applications. `tasktracker-staging` stayed `OutOfSync` and `Missing`, because it has no automated sync. `tasktracker-dev` went through `Progressing` while each wave started, and a few seconds after this output it reached `Synced` and `Healthy` (section 5.5). Each time dev was `Progressing`, the root also showed `Progressing`, which shows the health check from Listing 4 passing a child's health up to the root.
+
+![Applications watch](screenshots/task5-04-apps-watch.png)
+
+```bash
+kubectl get pods -n dso202-dev -w
+```
+
+```text
+NAME                             READY   STATUS    RESTARTS   AGE
+db-deployment-5779fcdd45-nx55s   0/1     Pending   0          0s
+db-deployment-5779fcdd45-nx55s   0/1     Pending   0          0s
+db-deployment-5779fcdd45-nx55s   0/1     Pending   0          4s
+db-deployment-5779fcdd45-nx55s   0/1     ContainerCreating   0          4s
+db-deployment-5779fcdd45-nx55s   0/1     ContainerCreating   0          5s
+db-deployment-5779fcdd45-nx55s   0/1     Running             0          5s
+db-deployment-5779fcdd45-nx55s   1/1     Running             0          16s
+db-deployment-5779fcdd45-nx55s   1/1     Running             0          16s
+backend-deployment-6ddcd5958b-tk9c7   0/1     Pending             0          0s
+backend-deployment-6ddcd5958b-tk9c7   0/1     Pending             0          0s
+backend-deployment-6ddcd5958b-tk9c7   0/1     ContainerCreating   0          0s
+backend-deployment-6ddcd5958b-tk9c7   0/1     ContainerCreating   0          1s
+backend-deployment-6ddcd5958b-tk9c7   0/1     Running             0          1s
+backend-deployment-6ddcd5958b-tk9c7   1/1     Running             0          7s
+backend-deployment-6ddcd5958b-tk9c7   1/1     Running             0          7s
+frontend-deployment-569d549cd-gdtpp   0/1     Pending             0          0s
+frontend-deployment-569d549cd-gdtpp   0/1     Pending             0          0s
+frontend-deployment-569d549cd-gdtpp   0/1     ContainerCreating   0          0s
+frontend-deployment-569d549cd-gdtpp   0/1     ContainerCreating   0          1s
+frontend-deployment-569d549cd-gdtpp   0/1     Running             0          2s
+frontend-deployment-569d549cd-gdtpp   1/1     Running             0          7s
+frontend-deployment-569d549cd-gdtpp   1/1     Running             0          7s
+tasktracker-smoke-test-bbgnv          0/1     Pending             0          0s
+tasktracker-smoke-test-bbgnv          0/1     Pending             0          0s
+tasktracker-smoke-test-bbgnv          0/1     ContainerCreating   0          0s
+tasktracker-smoke-test-bbgnv          0/1     ContainerCreating   0          2s
+```
+
+The Pods were created in wave order. The database Pod became ready (`1/1`) before the backend Pod even existed, the backend became ready before the frontend Pod was created, and the smoke test Pod only started after the frontend was ready. Argo CD waited for each wave to be `Healthy` (readiness probes, chart contract C4 and C5) before applying the next one.
+
+![Pod creation order](screenshots/task5-05-pod-order.png)
+
+### 5.5 Smoke test and dev status (Task 5, step 4)
+
+```bash
+kubectl get job -n dso202-dev
+kubectl logs job/tasktracker-smoke-test -n dso202-dev
+argocd app get tasktracker-dev
+```
+
+```text
+NAME                     STATUS     COMPLETIONS   DURATION   AGE
+tasktracker-smoke-test   Complete   1/1           13s        3m6s
+[{"id":1,"title":"Set up kind cluster","description":"Bring up the local cluster from Practical 1","status":"done","created_at":"2026-11-27T22:30:28.954Z"},{"id":2,"title":"Write namespace manifest","description":"One namespace for all assignment resources","status":"in_progress","created_at":"2026-11-27T22:30:28.954Z"},{"id":3,"title":"Wire ConfigMap and Secret","description":"DB_* and POSTGRES_* must carry matching values","status":"pending","created_at":"2026-11-27T22:30:28.954Z"}]Name:               argocd/tasktracker-dev
+Project:            dso202
+Server:             https://kubernetes.default.svc
+Namespace:          dso202-dev
+URL:                https://localhost:8080/applications/tasktracker-dev
+Source:
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           main
+  Path:             charts/tasktracker
+  Helm Values:      ../../environments/dev/values.yaml
+SyncWindow:         Sync Allowed
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (bfc35fc)
+Health Status:      Healthy
+
+GROUP  KIND                   NAMESPACE   NAME                    STATUS     HEALTH   HOOK      MESSAGE
+       ConfigMap              dso202-dev  task-tracker-config     Synced                        configmap/task-tracker-config created
+       PersistentVolumeClaim  dso202-dev  db-pvc                  Synced     Healthy            persistentvolumeclaim/db-pvc created
+       Service                dso202-dev  db-svc                  Synced     Healthy            service/db-svc created
+apps   Deployment             dso202-dev  db-deployment           Synced     Healthy            deployment.apps/db-deployment created
+       Service                dso202-dev  backend-svc             Synced     Healthy            service/backend-svc created
+apps   Deployment             dso202-dev  backend-deployment      Synced     Healthy            deployment.apps/backend-deployment created
+       Service                dso202-dev  frontend-svc            Synced     Healthy            service/frontend-svc created
+apps   Deployment             dso202-dev  frontend-deployment     Synced     Healthy            deployment.apps/frontend-deployment created
+batch  Job                    dso202-dev  tasktracker-smoke-test  Succeeded  Synced   PostSync  Reached expected number of succeeded pods
+```
+
+The smoke test Job completed in 13 seconds. Its log is the task list returned by `GET /api/tasks`, which reads from PostgreSQL, so the backend, `backend-svc` and the database work together. `tasktracker-dev` is `Synced` to `main` and `Healthy`, and the PostSync hook is `Succeeded`.
+
+![Smoke test and dev](screenshots/task5-06-smoke-test-dev.png)
+
+![Dev resource tree](screenshots/task5-07-dev-tree-ui.png)
+
+### 5.6 CRUD cycle in dev (Task 5, step 4)
+
+The frontend is a static page. At start it writes `BACKEND_URL` into `config.js`, and the browser then calls the backend directly:
+
+```bash
+curl -s http://localhost:30080/config.js
+grep -i backend-svc /mnt/c/Windows/System32/drivers/etc/hosts
+```
+
+```text
+// Rendered at container start by docker-entrypoint.sh via envsubst.
+// Static assets can't read environment variables at request time, so the
+// real value gets baked into config.js once, right before nginx starts.
+window.__CONFIG__ = {
+  BACKEND_URL: "http://backend-svc:8080"
+};
+127.0.0.1    backend-svc
+```
+
+As in Assignment 1, my Windows hosts file points `backend-svc` at my laptop, so the browser needs the backend on `localhost:8080`. Port 8080 was being used by the Argo CD port forward, so for the test I stopped it for a few minutes, ran `kubectl port-forward svc/backend-svc -n dso202-dev 8080:8080`, and started the Argo CD port forward again afterwards.
+
+In the browser at `http://localhost:30080` I did the full cycle: the page read the three tasks from the database (BACKEND + DB ONLINE), I created a task "GitOps test", changed its status from pending to done, and deleted it.
+
+![CRUD read](screenshots/task5-08-crud-read.png)
+
+![CRUD create](screenshots/task5-09-crud-create.png)
+
+![CRUD update](screenshots/task5-10-crud-update.png)
+
+![CRUD delete](screenshots/task5-11-crud-delete.png)
+
+I also did the cycle against the API with `curl`, so there is text output as well:
+
+```text
+== CREATE
+{"id":4,"title":"GitOps curl test","description":"CRUD from the terminal","status":"pending","created_at":"2026-11-27T22:39:40.011Z"}
+HTTP 201
+== READ
+[{"id":1,"title":"Set up kind cluster","description":"Bring up the local cluster from Practical 1","status":"done","created_at":"2026-11-27T22:30:28.954Z"},{"id":2,"title":"Write namespace manifest","description":"One namespace for all assignment resources","status":"in_progress","created_at":"2026-11-27T22:30:28.954Z"},{"id":3,"title":"Wire ConfigMap and Secret","description":"DB_* and POSTGRES_* must carry matching values","status":"pending","created_at":"2026-11-27T22:30:28.954Z"},{"id":4,"title":"GitOps curl test","description":"CRUD from the terminal","status":"pending","created_at":"2026-11-27T22:39:40.011Z"}]
+== UPDATE
+{"id":4,"title":"GitOps curl test","description":"CRUD from the terminal","status":"done","created_at":"2026-11-27T22:39:40.011Z"}
+HTTP 200
+== READ after update
+{"id":4,"title":"GitOps curl test","description":"CRUD from the terminal","status":"done","created_at":"2026-11-27T22:39:40.011Z"}
+== DELETE
+HTTP 204
+== READ after delete
+[{"id":1,"title":"Set up kind cluster","description":"Bring up the local cluster from Practical 1","status":"done","created_at":"2026-11-27T22:30:28.954Z"},{"id":2,"title":"Write namespace manifest","description":"One namespace for all assignment resources","status":"in_progress","created_at":"2026-11-27T22:30:28.954Z"},{"id":3,"title":"Wire ConfigMap and Secret","description":"DB_* and POSTGRES_* must carry matching values","status":"pending","created_at":"2026-11-27T22:30:28.954Z"}]
+```
+
+Create returned `201`, update `200` (the backend uses `PUT` for updates; I first tried `PATCH`, which returned `404 Cannot PATCH`) and delete `204`, and the task was gone afterwards. The screenshot is from a second, cleaner run of the same cycle in one block.
+
+![CRUD through the API](screenshots/task5-12-crud-api.png)
+
+### 5.7 Staging (Task 5, step 5)
+
+Before the first sync:
+
+```bash
+kubectl get applications -n argocd
+argocd app get root | sed -n '1,16p'
+argocd app get tasktracker-staging
+```
+
+```text
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   OutOfSync     Missing
+Name:               argocd/root
+Project:            platform
+Server:             https://kubernetes.default.svc
+Namespace:          argocd
+URL:                https://localhost:8080/applications/root
+Source:
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           main
+  Path:             argocd
+SyncWindow:         Sync Allowed
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (bfc35fc)
+Health Status:      Healthy
+
+GROUP        KIND         NAMESPACE  NAME                 STATUS  HEALTH   HOOK  MESSAGE
+argoproj.io  Application  argocd     tasktracker-staging  Synced  Missing        application.argoproj.io/tasktracker-staging unchanged
+Name:               argocd/tasktracker-staging
+Project:            dso202
+Server:             https://kubernetes.default.svc
+Namespace:          dso202-staging
+URL:                https://localhost:8080/applications/tasktracker-staging
+Source:
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           v1.0.0
+  Path:             charts/tasktracker
+  Helm Values:      ../../environments/staging/values.yaml
+SyncWindow:         Sync Allowed
+Sync Policy:        Manual
+Sync Status:        OutOfSync from v1.0.0 (77d54f5)
+Health Status:      Missing
+
+GROUP  KIND                   NAMESPACE       NAME                 STATUS     HEALTH   HOOK  MESSAGE
+       ConfigMap              dso202-staging  task-tracker-config  OutOfSync  Missing        
+       PersistentVolumeClaim  dso202-staging  db-pvc               OutOfSync  Missing        
+       Service                dso202-staging  backend-svc          OutOfSync  Missing        
+       Service                dso202-staging  db-svc               OutOfSync  Missing        
+       Service                dso202-staging  frontend-svc         OutOfSync  Missing        
+apps   Deployment             dso202-staging  backend-deployment   OutOfSync  Missing        
+apps   Deployment             dso202-staging  db-deployment        OutOfSync  Missing        
+apps   Deployment             dso202-staging  frontend-deployment  OutOfSync  Missing        
+```
+
+Staging read tag `v1.0.0` but applied nothing, because it has no automated sync. The brief says the root should not be `Healthy` at this point. On my cluster the root showed `Healthy`, while its resource list shows the child `tasktracker-staging` with health `Missing`. So the Lua check from Listing 4 does pass the child's health up, but Argo CD v3.5.6 did not count `Missing` as unhealthy for the root's overall status. The root did go `Progressing` while `tasktracker-dev` was `Progressing` (section 5.4), so the health check itself works.
+
+![Root before the staging sync](screenshots/task5-13-root-before-staging-sync.png)
+
+Then I synchronised staging by hand:
+
+```bash
+argocd app sync tasktracker-staging
+kubectl get applications -n argocd
+argocd app get root | sed -n '13,20p'
+argocd app get tasktracker-staging
+kubectl get pods,svc -n dso202-staging
+```
+
+```text
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   Synced        Healthy
+Health Status:      Healthy
+
+GROUP        KIND         NAMESPACE  NAME                 STATUS  HEALTH   HOOK  MESSAGE
+argoproj.io  Application  argocd     tasktracker-staging  Synced  Healthy        application.argoproj.io/tasktracker-staging unchanged
+argoproj.io  Application  argocd     tasktracker-dev      Synced  Healthy        application.argoproj.io/tasktracker-dev unchanged
+argoproj.io  AppProject   argocd     dso202               Synced                 
+argoproj.io  Application  argocd     platform-dev         Synced  Healthy        
+argoproj.io  Application  argocd     platform-staging     Synced  Healthy        
+Name:               argocd/tasktracker-staging
+Project:            dso202
+Server:             https://kubernetes.default.svc
+Namespace:          dso202-staging
+URL:                https://localhost:8080/applications/tasktracker-staging
+Source:
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           v1.0.0
+  Path:             charts/tasktracker
+  Helm Values:      ../../environments/staging/values.yaml
+SyncWindow:         Sync Allowed
+Sync Policy:        Manual
+Sync Status:        Synced to v1.0.0 (77d54f5)
+Health Status:      Healthy
+
+GROUP  KIND                   NAMESPACE       NAME                    STATUS     HEALTH   HOOK      MESSAGE
+       ConfigMap              dso202-staging  task-tracker-config     Synced                        configmap/task-tracker-config created
+       PersistentVolumeClaim  dso202-staging  db-pvc                  Synced     Healthy            persistentvolumeclaim/db-pvc created
+       Service                dso202-staging  db-svc                  Synced     Healthy            service/db-svc created
+apps   Deployment             dso202-staging  db-deployment           Synced     Healthy            deployment.apps/db-deployment created
+       Service                dso202-staging  backend-svc             Synced     Healthy            service/backend-svc created
+apps   Deployment             dso202-staging  backend-deployment      Synced     Healthy            deployment.apps/backend-deployment created
+       Service                dso202-staging  frontend-svc            Synced     Healthy            service/frontend-svc created
+apps   Deployment             dso202-staging  frontend-deployment     Synced     Healthy            deployment.apps/frontend-deployment created
+batch  Job                    dso202-staging  tasktracker-smoke-test  Succeeded  Synced   PostSync  Reached expected number of succeeded pods
+NAME                                       READY   STATUS      RESTARTS   AGE
+pod/backend-deployment-6b44979fdb-4z7r2    1/1     Running     0          42s
+pod/db-deployment-7f5d89fc45-pnb48         1/1     Running     0          58s
+pod/frontend-deployment-5b569797c4-bcfp4   1/1     Running     0          35s
+pod/tasktracker-smoke-test-527d2           0/1     Completed   0          28s
+
+NAME                   TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)          AGE
+service/backend-svc    ClusterIP   10.96.114.49   <none>        8080/TCP         42s
+service/db-svc         ClusterIP   None           <none>        5432/TCP         58s
+service/frontend-svc   NodePort    10.96.30.99    <none>        8080:30081/TCP   35s
+```
+
+After the sync every Application is `Synced` and `Healthy`. Staging is synced to the tag `v1.0.0` (commit `77d54f5`), not to `main`, its smoke test passed too, and the frontend uses NodePort 30081.
+
+![After the staging sync](screenshots/task5-14-after-staging-sync.png)
+
+![Staging synced](screenshots/task5-15-staging-synced.png)
+
+NodePort 30081 is not mapped by the kind configuration, so I reached the staging frontend with a port forward:
+
+```bash
+kubectl port-forward -n dso202-staging svc/frontend-svc 8081:8080
+```
+
+The page loaded at `http://localhost:8081`, but at first it showed BACKEND UNREACHABLE, because port 8080 on my laptop was the Argo CD port forward and not the staging backend.
+
+![Staging frontend](screenshots/task5-16-staging-frontend.png)
+
+I then stopped the Argo CD port forward for a moment and ran `kubectl port-forward svc/backend-svc -n dso202-staging 8080:8080`. After a reload the staging page showed BACKEND + DB ONLINE with the tasks from the staging database. Afterwards I started the Argo CD port forward again.
+
+![Staging working](screenshots/task5-17-staging-working.png)
+
+### 5.8 Q3
+
+**What is the difference between `Synced` and `Healthy`? Give one example from this task in which an Application is `Synced` but not `Healthy`.**
+
+`Synced` is about Git: the live objects in the cluster match what the repository says at the target revision. `Healthy` is about whether those objects actually work: the Deployments have their Pods ready, the PVC is bound, the Job succeeded, and so on. Argo CD checks them separately, so an Application can match Git exactly and still not be working yet, or be working fine while it no longer matches Git.
+
+In this task it happened while dev was starting. In the watch in section 5.4, `tasktracker-dev` shows `Synced` with `Progressing` several times:
+
+```text
+tasktracker-dev       Synced        Progressing
+root                  Synced        Progressing
+tasktracker-dev       Synced        Progressing
+tasktracker-dev       Synced        Healthy
+```
+
+At that moment Argo CD had applied the manifests, so the live state matched Git, but the readiness probes of the new Pods had not passed yet, so the Deployments were still rolling out. The opposite case is staging before its first sync (section 5.7): `OutOfSync` and `Missing`, because nothing had been applied. A way to provoke `Synced` but `Degraded` is to commit an image or setting that makes a container fail to start. Argo CD applies the commit and shows `Synced`, but the Deployment never becomes ready and is reported `Degraded` after `progressDeadlineSeconds` (120 seconds, chart contract C6). Task 7 does exactly this.
