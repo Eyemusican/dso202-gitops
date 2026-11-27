@@ -53,3 +53,11 @@ spec:
       kind: PersistentVolumeClaim
     - group: batch
       kind: Job
+    # Added in Task 6: the chart does not render these two kinds; Kubernetes
+    # creates them from the Deployments and the Job. Argo CD only shows child
+    # objects whose kind the project permits, so without them the ReplicaSets
+    # and Pods are hidden from the resource tree and their logs cannot be read.
+    - group: apps
+      kind: ReplicaSet
+    - group: ""
+      kind: Pod
