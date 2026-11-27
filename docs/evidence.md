@@ -1351,3 +1351,245 @@ tasktracker-dev       Synced        Healthy
 ```
 
 At that moment Argo CD had applied the manifests, so the live state matched Git, but the readiness probes of the new Pods had not passed yet, so the Deployments were still rolling out. The opposite case is staging before its first sync (section 5.7): `OutOfSync` and `Missing`, because nothing had been applied. A way to provoke `Synced` but `Degraded` is to commit an image or setting that makes a container fail to start. Argo CD applies the commit and shows `Synced`, but the Deployment never becomes ready and is reported `Degraded` after `progressDeadlineSeconds` (120 seconds, chart contract C6). Task 7 does exactly this.
+
+---
+
+## Task 6: Access Control for Argo CD Users
+
+### 6.1 The reviewer account (Task 6, step 1)
+
+```bash
+argocd account list
+```
+
+```text
+NAME      ENABLED  CAPABILITIES
+admin     true     login
+reviewer  true     login
+```
+
+Both accounts exist. `reviewer` comes from `accounts.reviewer: login` in Listing 4, so it can sign in but cannot create API tokens.
+
+![Account list](screenshots/task6-01-account-list.png)
+
+### 6.2 Reviewer password (Task 6, step 2)
+
+The brief's command asks for the admin password and the new password in hidden prompts. Pasting into a hidden prompt had failed for me in Task 2, so I passed both values from outside the command line: the admin password straight from the cluster, and a random reviewer password that I generated into a file in `../dso202-keys/` (outside the repository, permission 600). Neither value appears on screen or in my shell history.
+
+```bash
+openssl rand -hex 8 > ../dso202-keys/reviewer-password.txt
+chmod 600 ../dso202-keys/reviewer-password.txt
+argocd account update-password --account reviewer \
+  --current-password "$(argocd admin initial-password -n argocd | head -1)" \
+  --new-password "$(cat ../dso202-keys/reviewer-password.txt)"
+ls -l ../dso202-keys/
+```
+
+```text
+Password updated
+total 12
+-rw------- 1 tenzin tenzin   17 Nov 28 05:16 reviewer-password.txt
+-rw------- 1 tenzin tenzin 7087 Nov 28 04:15 sealing-key.backup.yaml
+```
+
+![Reviewer password](screenshots/task6-02-reviewer-password.png)
+
+### 6.3 What reviewer can and cannot do (Task 6, step 3)
+
+I signed in as `reviewer` under its own context name, so my admin session was not overwritten, and named the context in every command:
+
+```bash
+argocd login localhost:8080 --username reviewer --insecure --name reviewer \
+  --password "$(cat ../dso202-keys/reviewer-password.txt)"
+argocd --argocd-context reviewer app list
+argocd --argocd-context reviewer account can-i get applications 'dso202/tasktracker-dev'
+argocd --argocd-context reviewer account can-i sync applications 'dso202/tasktracker-dev'
+argocd --argocd-context reviewer account can-i get logs 'dso202/tasktracker-dev'
+argocd --argocd-context reviewer proj get platform
+```
+
+```text
+'reviewer:login' logged in successfully
+Context 'reviewer' updated
+NAME                        CLUSTER                         NAMESPACE       PROJECT  STATUS  HEALTH   SYNCPOLICY  CONDITIONS  REPO                                             PATH                TARGET
+argocd/tasktracker-dev      https://kubernetes.default.svc  dso202-dev      dso202   Synced  Healthy  Auto-Prune  <none>      https://github.com/Eyemusican/dso202-gitops.git  charts/tasktracker  main
+argocd/tasktracker-staging  https://kubernetes.default.svc  dso202-staging  dso202   Synced  Healthy  Manual      <none>      https://github.com/Eyemusican/dso202-gitops.git  charts/tasktracker  v1.0.0
+yes
+no
+no
+{"level":"fatal","msg":"rpc error: code = PermissionDenied desc = permission denied: projects, get, platform, sub: reviewer, iat: 2026-11-27T23:17:11Z","time":"2026-11-28T05:17:12+06:00"}
+```
+
+This matches the brief: `reviewer` only sees the two Applications in the `dso202` project (not `root`, `sealed-secrets` or the platform Applications), `get applications` is `yes`, `sync applications` is `no`, `get logs` is `no`, and reading the `platform` project is denied.
+
+![Reviewer CLI tests](screenshots/task6-03-reviewer-cli-tests.png)
+
+In a private browser window signed in as `reviewer`, only the two Task Tracker Applications were listed. Pressing Sync on `tasktracker-dev` was refused with `permission denied: applications, sync, dso202/tasktracker-dev, sub: reviewer`, and the panel of `backend-deployment` had only the Summary and Events tabs, with no Logs tab.
+
+![Reviewer UI app list](screenshots/task6-04-reviewer-ui-apps.png)
+
+![Reviewer sync denied](screenshots/task6-05-reviewer-sync-denied.png)
+
+![Reviewer logs hidden](screenshots/task6-06-reviewer-logs-hidden.png)
+
+### 6.4 Granting log access (Task 6, step 4)
+
+I removed the `#` in front of the logs rule in Listing 5 and committed it:
+
+```bash
+git diff
+git add bootstrap/argocd/argocd-rbac-cm-patch.yaml
+git commit -q -m "Updating reviewer rbac"
+git push -q
+git log --oneline -1
+```
+
+```text
+diff --git a/bootstrap/argocd/argocd-rbac-cm-patch.yaml b/bootstrap/argocd/argocd-rbac-cm-patch.yaml
+index d188ca8..1d07828 100644
+--- a/bootstrap/argocd/argocd-rbac-cm-patch.yaml
++++ b/bootstrap/argocd/argocd-rbac-cm-patch.yaml
+@@ -24,4 +24,4 @@ data:
+     # Task 6, step 4 adds the line below. Until it is present, container logs
+     # are hidden from this account: since Argo CD 3.0, logs are a separate RBAC
+     # resource and are no longer implied by read access to the application.
+-    # p, reviewer, logs, get, dso202/*, allow
++    p, reviewer, logs, get, dso202/*, allow
+acdfdcd (HEAD -> main, origin/main) Updating reviewer rbac
+```
+
+![RBAC logs commit](screenshots/task6-07-rbac-logs-commit.png)
+
+This ConfigMap belongs to the bootstrap layer, which the root Application does not manage, so the commit alone changed nothing in the cluster. I applied the bootstrap layer again by hand:
+
+```bash
+kubectl apply -k bootstrap/argocd --server-side --force-conflicts | grep -E 'argocd-rbac-cm|argocd-cm'
+argocd --argocd-context reviewer account can-i get logs 'dso202/tasktracker-dev'
+```
+
+```text
+configmap/argocd-cm serverside-applied
+configmap/argocd-cmd-params-cm serverside-applied
+configmap/argocd-rbac-cm serverside-applied
+yes
+```
+
+`get logs` changed from `no` to `yes`.
+
+![Logs allowed](screenshots/task6-08-logs-allowed.png)
+
+### 6.5 Problem: no Pod logs in the UI, and fix
+
+The CLI said `yes`, but the reviewer window still showed no Logs tab. I first restarted the API server, as the brief suggests:
+
+```bash
+kubectl rollout restart deployment argocd-server -n argocd
+kubectl rollout status deployment argocd-server -n argocd --timeout=120s
+```
+
+```text
+deployment.apps/argocd-server restarted
+Waiting for deployment "argocd-server" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "argocd-server" rollout to finish: 1 old replicas are pending termination...
+deployment "argocd-server" successfully rolled out
+```
+
+That did not change anything. When I opened the Pods view of `tasktracker-dev` it said "Your application has no pod groups", and the resource tree had never shown any ReplicaSets or Pods, not even for `admin`. The reason is the `dso202` project: Argo CD only shows the child objects of an Application whose kind the project permits. My whitelist from Task 3 only allowed the kinds the chart renders, and the ReplicaSets and Pods are not rendered by the chart; Kubernetes creates them from the Deployments and the Job. So they were hidden, and there was no Pod whose logs could be opened.
+
+I added `ReplicaSet` and `Pod` to the whitelist through Git, with a comment explaining why:
+
+```bash
+git diff
+git add argocd/projects/dso202.yaml
+git commit -q -m "Updating dso202 project"
+git push -q
+git log --oneline -1
+```
+
+```text
+diff --git a/argocd/projects/dso202.yaml b/argocd/projects/dso202.yaml
+index 653efec..dd0dfa9 100644
+--- a/argocd/projects/dso202.yaml
++++ b/argocd/projects/dso202.yaml
+@@ -53,3 +53,11 @@ spec:
+       kind: PersistentVolumeClaim
+     - group: batch
+       kind: Job
++    # Added in Task 6: the chart does not render these two kinds; Kubernetes
++    # creates them from the Deployments and the Job. Argo CD only shows child
++    # objects whose kind the project permits, so without them the ReplicaSets
++    # and Pods are hidden from the resource tree and their logs cannot be read.
++    - group: apps
++      kind: ReplicaSet
++    - group: ""
++      kind: Pod
+d3b3eb4 (HEAD -> main, origin/main) Updating dso202 project
+```
+
+The `dso202` project is a file under `argocd/`, so the root Application applied the change by itself. The whitelist still contains no Namespace, ResourceQuota, LimitRange, Role, RoleBinding or SealedSecret, so the project still cannot change its own limits.
+
+### 6.6 Back to the admin session (Task 6, step 5)
+
+Signing in as `reviewer` had made it the current CLI context, so admin commands such as `argocd app get root` were denied. I signed in as `admin` again:
+
+```bash
+argocd login localhost:8080 --username admin --insecure \
+  --password "$(argocd admin initial-password -n argocd | head -1)"
+argocd context
+argocd app get root --refresh | sed -n '12,14p'
+```
+
+```text
+'admin:login' logged in successfully
+Context 'localhost:8080' updated
+CURRENT  NAME            SERVER
+*        localhost:8080  localhost:8080
+         reviewer        localhost:8080
+Sync Status:        OutOfSync from main (d3b3eb4)
+Health Status:      Healthy
+```
+
+![Back to admin](screenshots/task6-10-back-to-admin.png)
+
+The root had seen the commit and synced it a few seconds later:
+
+```bash
+argocd app get root | sed -n '12,14p'
+argocd proj get dso202 | grep -i -E 'namespace|resource'
+kubectl get appproject dso202 -n argocd -o jsonpath='{range .spec.namespaceResourceWhitelist[*]}{.group}{"/"}{.kind}{"\n"}{end}'
+```
+
+```text
+Sync Status:        Synced to main (d3b3eb4)
+Health Status:      Healthy
+
+Source Namespaces:           <none>
+Allowed Cluster Resources:   <none>
+Denied Namespaced Resources: <none>
+Orphaned Resources:          disabled
+apps/Deployment
+/Service
+/ConfigMap
+/PersistentVolumeClaim
+batch/Job
+apps/ReplicaSet
+/Pod
+```
+
+![Whitelist updated](screenshots/task6-11-whitelist-updated.png)
+
+### 6.7 Reviewer session showing Pod logs
+
+After that the Pods appeared in the tree, and in the private window signed in as `reviewer` the backend Pod had a Logs tab with its log lines (`[db] connected` and `[server] listening on :8080`).
+
+![Reviewer session showing Pod logs](screenshots/task6-09-reviewer-logs-visible.png)
+
+### 6.8 Q4
+
+**What does Argo CD RBAC control, what does Kubernetes RBAC control, and where is each configured? What would change in `policy.csv` if SSO were connected?**
+
+Argo CD RBAC controls what a person can do through Argo CD itself, in the UI, the CLI or the API: which Applications and projects they can see, and whether they can sync, delete, read logs, open a terminal and so on. It is configured in the `argocd-rbac-cm` ConfigMap in the `argocd` namespace (`policy.csv` and `policy.default`), and here it lives in Git as `bootstrap/argocd/argocd-rbac-cm-patch.yaml`. Local users like `reviewer` are declared in `argocd-cm`.
+
+Kubernetes RBAC controls what a user or ServiceAccount can do directly against the Kubernetes API, for example with `kubectl get pods` in a namespace. It is configured with Role, RoleBinding, ClusterRole and ClusterRoleBinding objects; in my repository that is `platform/<env>/rbac.yaml`, delivered by the platform Applications. The two are separate: Argo CD itself acts on the cluster through its own ServiceAccounts, so a person with only Argo CD rights never needs Kubernetes rights, and someone with `kubectl` rights can bypass Argo CD completely.
+
+If the organisation's identity provider were connected through SSO, the local `reviewer` account would no longer be needed. The rules in `policy.csv` would be written for the groups that the identity provider sends, for example `g, dso202-reviewers, role:dso202-reviewer` together with `p, role:dso202-reviewer, applications, get, dso202/*, allow` and the logs rule for that role. Access would then be managed by adding people to or removing them from the group in the identity provider, instead of creating and deleting local accounts and passwords in Argo CD.
