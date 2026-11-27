@@ -1,30 +1,39 @@
-{{- /*
-frontend-deployment.yaml - the web page, replicaCount copies.
-Only needs BACKEND_URL, so only the ConfigMap checksum is used.
-*/}}
+# =============================================================================
+# File        : charts/tasktracker/templates/frontend-deployment.yaml
+# Assignment  : DSO202 Assignment 4 (from Assignment 3, adjusted in Task 1)
+# Descriptor  : Unit I 1.3 - Deployments; chart contract C1, C2, C4 to C7
+# Purpose     : The web page. Only needs BACKEND_URL from the ConfigMap.
+# =============================================================================
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: frontend-deployment
   labels:
-    {{- include "task-tracker.labels" . | nindent 4 }}
+    {{- include "tasktracker.labels" . | nindent 4 }}
     tier: frontend
+  annotations:
+    # C5: wave 2, after the backend (wave 1) is Healthy.
+    argocd.argoproj.io/sync-wave: "2"
 spec:
   replicas: {{ .Values.frontend.replicaCount }}
+  # C6: a rollout that makes no progress for 120 seconds is reported as
+  # failed (Argo CD shows Degraded). The Kubernetes default is 600 seconds.
+  progressDeadlineSeconds: 120
   selector:
     matchLabels:
-      {{- include "task-tracker.selectorLabels" . | nindent 6 }}
+      {{- include "tasktracker.selectorLabels" . | nindent 6 }}
       tier: frontend
   template:
     metadata:
       labels:
-        {{- include "task-tracker.labels" . | nindent 8 }}
+        {{- include "tasktracker.labels" . | nindent 8 }}
         tier: frontend
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       containers:
         - name: frontend
+          # C1: repository and tag both come from values.
           image: "{{ .Values.frontend.image.repository }}:{{ .Values.frontend.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
           ports:
@@ -35,5 +44,17 @@ spec:
                 configMapKeyRef:
                   name: task-tracker-config
                   key: BACKEND_URL
+            # C2: extra variables for this tier, from values only.
+            {{- with .Values.frontend.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # C4: ready only when the page is served.
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          # C7: requests and limits, required by the namespace ResourceQuota.
           resources:
             {{- toYaml .Values.frontend.resources | nindent 12 }}

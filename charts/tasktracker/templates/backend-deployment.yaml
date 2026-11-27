@@ -1,31 +1,40 @@
-{{- /*
-backend-deployment.yaml - the API, replicaCount copies.
-Reads DB settings from the ConfigMap and credentials from the Secret.
-*/}}
+# =============================================================================
+# File        : charts/tasktracker/templates/backend-deployment.yaml
+# Assignment  : DSO202 Assignment 4 (from Assignment 3, adjusted in Task 1)
+# Descriptor  : Unit I 1.3 - Deployments; chart contract C1 to C7
+# Purpose     : The API. Reads database settings from the ConfigMap and the
+#               credentials from the existing Secret named in values.
+# =============================================================================
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: backend-deployment
   labels:
-    {{- include "task-tracker.labels" . | nindent 4 }}
+    {{- include "tasktracker.labels" . | nindent 4 }}
     tier: backend
+  annotations:
+    # C5: wave 1, after the database (wave 0) is Healthy.
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   replicas: {{ .Values.backend.replicaCount }}
+  # C6: a rollout that makes no progress for 120 seconds is reported as
+  # failed (Argo CD shows Degraded). The Kubernetes default is 600 seconds.
+  progressDeadlineSeconds: 120
   selector:
     matchLabels:
-      {{- include "task-tracker.selectorLabels" . | nindent 6 }}
+      {{- include "tasktracker.selectorLabels" . | nindent 6 }}
       tier: backend
   template:
     metadata:
       labels:
-        {{- include "task-tracker.labels" . | nindent 8 }}
+        {{- include "tasktracker.labels" . | nindent 8 }}
         tier: backend
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
       containers:
         - name: backend
+          # C1: repository and tag both come from values.
           image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
           ports:
@@ -56,15 +65,29 @@ spec:
                 configMapKeyRef:
                   name: task-tracker-config
                   key: CORS_ORIGIN
+            # C3: credentials come from the existing Secret named in values.
             - name: DB_USER
               valueFrom:
                 secretKeyRef:
-                  name: task-tracker-secret
+                  name: {{ include "tasktracker.existingSecret" . }}
                   key: DB_USER
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: task-tracker-secret
+                  name: {{ include "tasktracker.existingSecret" . }}
                   key: DB_PASSWORD
+            # C2: extra variables for this tier, from values only. Adding one
+            # variable to the backend is a change to environments/<env>/values.yaml.
+            {{- with .Values.backend.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # C4: ready only when the API answers GET /api/status.
+          readinessProbe:
+            httpGet:
+              path: /api/status
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          # C7: requests and limits, required by the namespace ResourceQuota.
           resources:
             {{- toYaml .Values.backend.resources | nindent 12 }}

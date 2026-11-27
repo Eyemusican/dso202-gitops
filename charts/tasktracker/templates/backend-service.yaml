@@ -1,17 +1,24 @@
-{{- /*
-backend-service.yaml - ClusterIP, internal only, as Assignment 1 required.
-*/}}
+# =============================================================================
+# File        : charts/tasktracker/templates/backend-service.yaml
+# Assignment  : DSO202 Assignment 4 (from Assignment 3)
+# Descriptor  : Unit I 1.4 - Services; chart contract C5
+# Purpose     : ClusterIP Service for the API, internal only, as in
+#               Assignment 1. The smoke test (Task 5) calls it by this name.
+# =============================================================================
 apiVersion: v1
 kind: Service
 metadata:
   name: backend-svc
   labels:
-    {{- include "task-tracker.labels" . | nindent 4 }}
+    {{- include "tasktracker.labels" . | nindent 4 }}
     tier: backend
+  annotations:
+    # C5: the backend tier is wave 1.
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   type: ClusterIP
   selector:
-    {{- include "task-tracker.selectorLabels" . | nindent 4 }}
+    {{- include "tasktracker.selectorLabels" . | nindent 4 }}
     tier: backend
   ports:
     - port: 8080
