@@ -60,7 +60,7 @@ sealed-secrets/sealed-secrets   2.20.0          0.40.0          Helm chart for t
 sealed-secrets/sealed-secrets   2.19.3          0.39.1          Helm chart for the sealed-secrets controller.
 ````
 
-The `argocd` and `kubeseal` CLIs were not installed at first, so I installed them from their official release pages at the pinned versions (v3.5.6 and v0.40.0). Chart 2.20.0 with controller 0.40.0 is in the list, so nothing had to be reported to the tutor. Newer charts exist, but I stayed on the pinned version.
+The `argocd` and `kubeseal` CLIs were not installed at first, so I installed them from their official release pages at the pinned versions (v3.5.6 and v0.40.0). Chart 2.20.0 with controller 0.40.0 is in the list, so the pinned version is available. Newer charts exist, but I stayed on the pinned version.
 
 ![Tool check](screenshots/task1-01-tool-check.png)
 
@@ -93,7 +93,7 @@ sarojsanyasi/dso202-db:1.0          47307c628300   423MB    117MB
 sarojsanyasi/dso202-frontend:1.0    c6e7d50ab698   112MB   28.8MB
 ````
 
-The published `1.0` images are built for arm64 only, and my laptop is amd64, so they cannot run here. As in Assignments 1 to 3, I use my own amd64 builds of the same `1.0` images, made from the source the tutor gave us and loaded into the kind nodes. The `1.1` tags needed in Task 7 are not published under this account, so I will ask the tutor about them before Task 7.
+The published `1.0` images are built for arm64 only, and my laptop is amd64, so they cannot run here. As in Assignments 1 to 3, I use my own amd64 builds of the same `1.0` images, made from the Assignment 1 source code and loaded into the kind nodes. The `1.1` tags needed in Task 7 are not published under this account, which affects Task 7 and is dealt with there.
 
 ![Tutor image check](screenshots/task1-02-image-check.png)
 
