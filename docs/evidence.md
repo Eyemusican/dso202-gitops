@@ -619,3 +619,285 @@ An empty group means the core API group (`v1`).
 The root Application belongs to the `platform` project, and Argo CD will not create an Application whose project does not exist yet. So `platform` has to be there before the root, which means the root cannot create it, and a person has to apply it once during bootstrap. It is also the administrator level project (every cluster scoped kind, and the only one allowed to target `argocd`), so it is safer that it can only be changed on purpose by a person, and not by any merge to `main`. The `dso202` project is an ordinary workload boundary, so it is just a file in `argocd/projects/` that the root creates in wave `-3`, and every change to it goes through Git like everything else.
 
 If `dso202` could deploy into the `argocd` namespace, the chart could include an Application or AppProject object, because those objects live in `argocd`. A single commit to the chart could then create an Application in the `platform` project, or a new project that allows every kind and every namespace. The workload project would escape its own limits and get administrator rights over the whole cluster, which is why the Argo CD documentation treats write access to the `argocd` namespace as administrator capability.
+
+---
+
+## Task 4: Platform Layer and Sealed Secrets
+
+### 4.1 Controller installed through Git (Task 4, step 1)
+
+I added `argocd/applications/sealed-secrets.yaml` (Listing 9, unchanged), committed and pushed it. I did not apply it. The root Application found the new file and created the child Application, which installed chart `2.20.0` from the Sealed Secrets Helm repository.
+
+```bash
+git add argocd/applications/sealed-secrets.yaml
+git commit -q -m "Adding sealed secrets app"
+git push -q
+git log --oneline -1
+argocd app get root --refresh > /dev/null
+```
+
+```text
+1d3624e (HEAD -> main, origin/main) Adding sealed secrets app
+```
+
+![Sealed Secrets added through Git](screenshots/task4-01-sealed-secrets-commit.png)
+
+```bash
+kubectl get applications -n argocd
+kubectl get pods -n sealed-secrets
+kubectl get crd sealedsecrets.bitnami.com
+```
+
+```text
+NAME             SYNC STATUS   HEALTH STATUS
+root             Synced        Healthy
+sealed-secrets   Synced        Healthy
+NAME                                        READY   STATUS    RESTARTS   AGE
+sealed-secrets-controller-8b5ffdf69-wpck4   1/1     Running   0          52s
+NAME                        CREATED AT
+sealedsecrets.bitnami.com   2026-11-27T22:13:45Z
+```
+
+![Controller running](screenshots/task4-02-controller-running.png)
+
+### 4.2 Sealing key backup (Task 4, step 2)
+
+Before sealing anything I backed up the controller's key outside the repository, with permission 600:
+
+```bash
+mkdir -p ../dso202-keys
+kubectl get secret -n sealed-secrets -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml > ../dso202-keys/sealing-key.backup.yaml
+chmod 600 ../dso202-keys/sealing-key.backup.yaml
+ls -l ../dso202-keys/
+git status --short
+```
+
+```text
+total 8
+-rw------- 1 tenzin tenzin 7087 Nov 28 04:15 sealing-key.backup.yaml
+?? docs/screenshots/task4-01-sealed-secrets-commit.png
+?? docs/screenshots/task4-02-controller-running.png
+```
+
+The file is only readable by me, and `git status` does not list it because it is outside the repository. I never opened it or showed its contents.
+
+![Key backup](screenshots/task4-03-key-backup.png)
+
+### 4.3 Plaintext input (Task 4, step 3)
+
+The brief asks for the values to be typed in an editor so that they stay out of the shell history. I got the same result a different way: a short loop generated a random 32 character password for each environment with `openssl rand -hex 16` and wrote it straight into the file, so the values were never typed, printed or saved in the history. `DB_*` and `POSTGRES_*` carry the same values, and dev and staging have different passwords.
+
+```bash
+ls -l secrets-plain/
+cut -d= -f1 secrets-plain/dev.env
+cmp -s <(grep DB_PASSWORD secrets-plain/dev.env) <(grep DB_PASSWORD secrets-plain/staging.env) && echo "SAME passwords" || echo "dev and staging passwords differ"
+git status --short --ignored | grep secrets
+```
+
+```text
+total 8
+-rw------- 1 tenzin tenzin 136 Nov 28 04:17 dev.env
+-rw------- 1 tenzin tenzin 136 Nov 28 04:17 staging.env
+DB_USER
+DB_PASSWORD
+POSTGRES_USER
+POSTGRES_PASSWORD
+dev and staging passwords differ
+?? docs/screenshots/task4-01-sealed-secrets-commit.png
+!! secrets-plain/
+```
+
+`!!` means Git ignores `secrets-plain/`, because of the rule in Listing 1.
+
+![Plaintext ignored](screenshots/task4-04-plaintext-ignored.png)
+
+### 4.4 Sealing (Task 4, step 4)
+
+```bash
+export SEALED_SECRETS_CONTROLLER_NAMESPACE=sealed-secrets
+kubectl create secret generic tasktracker-credentials \
+  --namespace dso202-dev \
+  --from-env-file=secrets-plain/dev.env \
+  --dry-run=client -o yaml \
+  | kubeseal --format yaml \
+  > platform/dev/tasktracker-credentials.sealed.yaml
+# the same again with dso202-staging and secrets-plain/staging.env
+ls -l platform/*/tasktracker-credentials.sealed.yaml
+grep -E 'kind:|name:|namespace:|DB_|POSTGRES_' platform/dev/tasktracker-credentials.sealed.yaml | cut -c1-60
+```
+
+```text
+-rw-r--r-- 1 tenzin tenzin 3255 Nov 28 04:17 platform/dev/tasktracker-credentials.sealed.yaml
+-rw-r--r-- 1 tenzin tenzin 3263 Nov 28 04:17 platform/staging/tasktracker-credentials.sealed.yaml
+kind: SealedSecret
+  name: tasktracker-credentials
+  namespace: dso202-dev
+    DB_PASSWORD: AgA9HSkFbmrqLNa/Bq8SD8FHOIRQMJLzdeaCGyq0gdM
+    DB_USER: AgBpFX63oSp6A6tOjJOdIHuug8I/sqJjWSiwZYZWh+pemkl
+    POSTGRES_PASSWORD: AgAj+6ZbrXM1L3AkDDwBY+nLD9UU5CDtdxK46
+    POSTGRES_USER: AgAzH4SKXMn5k20SC33KY34li95U4UkE89/JguwdP
+      name: tasktracker-credentials
+      namespace: dso202-dev
+```
+
+The file has the same shape as Listing 12. The plaintext Secret was never written to disk: `--dry-run=client` only prints it, and `kubeseal` encrypts it inside the pipe. I added the standard comment header to both sealed files, which does not change the encrypted data.
+
+![Sealed files](screenshots/task4-05-sealed-files.png)
+
+### 4.5 Platform directories and Applications (Task 4, step 5)
+
+| File | Source |
+| --- | --- |
+| `platform/dev/namespace.yaml` | Listing 11 |
+| `platform/staging/namespace.yaml` | Listing 11 with the name and labels changed to staging |
+| `platform/<env>/quota-and-limits.yaml` | Assignment 2 (Task 1) |
+| `platform/<env>/rbac.yaml` | Written by me: a read only Role (`get`, `list`, `watch` on Pods, Pod logs, Services, ConfigMaps and Deployments) and a RoleBinding to the group `dso202-developers`. I did not do the optional RBAC part in Assignment 2, so there was no file to copy |
+| `platform/<env>/tasktracker-credentials.sealed.yaml` | Generated with `kubeseal` (4.4) |
+| `argocd/applications/platform-dev.yaml` | Listing 10 |
+| `argocd/applications/platform-staging.yaml` | Listing 10 with the name, path and destination namespace changed |
+
+```bash
+git log --oneline -3
+```
+
+```text
+fe77654 (HEAD -> main, origin/main) Adding platform layer
+f2553e7 Adding sealed credentials
+1d3624e Adding sealed secrets app
+```
+
+### 4.6 Result (Task 4, step 6)
+
+```bash
+kubectl get applications -n argocd
+kubectl get namespaces | grep dso202
+kubectl get sealedsecret -n dso202-dev
+kubectl describe secret tasktracker-credentials -n dso202-dev
+kubectl get resourcequota,limitrange -n dso202-dev
+```
+
+```text
+NAME               SYNC STATUS   HEALTH STATUS
+platform-dev       Synced        Healthy
+platform-staging   Synced        Healthy
+root               Synced        Healthy
+sealed-secrets     Synced        Healthy
+dso202-dev           Active   51s
+dso202-staging       Active   51s
+NAME                      STATUS   SYNCED   AGE
+tasktracker-credentials            True     50s
+Name:         tasktracker-credentials
+Namespace:    dso202-dev
+Labels:       <none>
+Annotations:  <none>
+
+Type:  Opaque
+
+Data
+====
+DB_PASSWORD:        32 bytes
+DB_USER:            8 bytes
+POSTGRES_PASSWORD:  32 bytes
+POSTGRES_USER:      8 bytes
+NAME                               REQUEST                                                     LIMIT                                          AGE
+resourcequota/task-tracker-quota   pods: 0/6, requests.cpu: 0/750m, requests.memory: 0/768Mi   limits.cpu: 0/1800m, limits.memory: 0/1536Mi   51s
+
+NAME                             CREATED AT
+limitrange/task-tracker-limits   2026-11-27T22:20:43Z
+```
+
+Both platform Applications are `Synced` and `Healthy`. Argo CD created both namespaces, the quota and the limits from Git, and the controller decrypted the SealedSecret into a normal Secret with the four keys (`SYNCED True`). `kubectl describe` only shows key names and sizes, never values.
+
+![Platform healthy](screenshots/task4-06-platform-healthy.png)
+
+### 4.7 Problem found before the history search, and fix
+
+Before running step 7 I noticed a problem. My first credentials used the user name `taskuser`. The Assignment 3 chart I copied in Task 1 (commit `b140427`) still had its class dummy values `taskuser` and `taskpass123` in `values.yaml` and `secret.yaml`. I removed them from the chart in commit `4504a81`, but Git history is permanent, so a search for `taskuser` would find that old commit.
+
+Nothing was running on these credentials yet, so I generated new ones with user names that have never been in the repository (`tracker_dev` and `tracker_staging`) and new random passwords, sealed them again, and committed the new sealed files:
+
+```text
+9b8dd31 (HEAD -> main, origin/main) Updating sealed credentials
+```
+
+The old dummy values in history belong to the Assignment 3 chart and are not used anywhere in this assignment.
+
+### 4.8 No plaintext in Git (Task 4, step 7)
+
+I searched the whole history for every credential value. The loop reads each value from the plaintext file and passes it to `git log -p --all -S`, so only the key name and the number of lines found are printed, never the value.
+
+```bash
+kubectl get applications -n argocd
+kubectl describe secret tasktracker-credentials -n dso202-dev | grep -E 'DB_|POSTGRES_'
+kubectl describe secret tasktracker-credentials -n dso202-staging | grep -E 'DB_|POSTGRES_'
+for env in dev staging; do
+  while IFS='=' read -r key value; do
+    echo "$env $key: $(git log -p --all -S"$value" | head | wc -l) lines found"
+  done < secrets-plain/$env.env
+done
+git status --short --ignored
+```
+
+```text
+NAME               SYNC STATUS   HEALTH STATUS
+platform-dev       Synced        Healthy
+platform-staging   Synced        Healthy
+root               Synced        Healthy
+sealed-secrets     Synced        Healthy
+DB_PASSWORD:        32 bytes
+DB_USER:            11 bytes
+POSTGRES_PASSWORD:  32 bytes
+POSTGRES_USER:      11 bytes
+DB_PASSWORD:        32 bytes
+DB_USER:            15 bytes
+POSTGRES_PASSWORD:  32 bytes
+POSTGRES_USER:      15 bytes
+--- history search, one line per credential value (0 = not found anywhere in Git) ---
+dev DB_USER: 0 lines found
+dev DB_PASSWORD: 0 lines found
+dev POSTGRES_USER: 0 lines found
+dev POSTGRES_PASSWORD: 0 lines found
+staging DB_USER: 0 lines found
+staging DB_PASSWORD: 0 lines found
+staging POSTGRES_USER: 0 lines found
+staging POSTGRES_PASSWORD: 0 lines found
+?? docs/screenshots/task4-01-sealed-secrets-commit.png
+?? docs/screenshots/task4-02-controller-running.png
+?? docs/screenshots/task4-03-key-backup.png
+?? docs/screenshots/task4-04-plaintext-ignored.png
+?? docs/screenshots/task4-05-sealed-files.png
+?? docs/screenshots/task4-06-platform-healthy.png
+!! docs/screenshots/sc.md
+!! secrets-plain/
+```
+
+Keys tested: `DB_USER`, `DB_PASSWORD`, `POSTGRES_USER` and `POSTGRES_PASSWORD` for both dev and staging. All eight searches found nothing. The new Secrets are live in both namespaces (the user name is now 11 bytes in dev and 15 bytes in staging).
+
+![History search](screenshots/task4-07-history-search.png)
+
+After that I deleted the plaintext input, as step 4 says:
+
+```bash
+rm secrets-plain/*.env
+rmdir secrets-plain
+ls secrets-plain
+ls -l ../dso202-keys/
+```
+
+```text
+ls: cannot access 'secrets-plain': No such file or directory
+total 8
+-rw------- 1 tenzin tenzin 7087 Nov 28 04:15 sealing-key.backup.yaml
+```
+
+The passwords were random and nothing needs them again. A rebuild (Task 9) uses the same sealed files together with the backed up key.
+
+![Plaintext deleted](screenshots/task4-08-plaintext-deleted.png)
+
+### 4.9 Q2
+
+**What does strict scope prevent, what is lost if the sealing key is lost, and what must be done?**
+
+With strict scope the name and the namespace are part of what is encrypted, so a SealedSecret can only be turned back into a Secret with exactly that name in exactly that namespace. This stops someone from taking the sealed dev credentials and applying them in another namespace, or under another name, to get them decrypted somewhere they are allowed to read Secrets. It also stops one environment from using another environment's credentials by mistake. That is why I had to seal dev and staging separately.
+
+If the sealing key is lost, every SealedSecret in the repository becomes unreadable for good, because only that private key can decrypt them. The Secrets that already exist in the running cluster keep working, but a new cluster cannot create them: after a rebuild the platform Applications would go `Degraded` with `no key could decrypt secret`, and the workloads could not start without their credentials. The fix is to install the controller so it makes a new key, get the plaintext values again (or choose new ones and change the database password to match), seal every Secret again for each namespace with the new key, commit the new files, and take a new backup of the new key straight away.
