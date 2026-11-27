@@ -19,7 +19,7 @@ All evidence is the real output from my laptop (Windows 11, WSL2 Ubuntu, Docker 
 
 ### 1.1 Tool check (section 3.2)
 
-````bash
+```bash
 docker version --format '{{.Server.Version}}'
 kind version
 kubectl version --client
@@ -30,9 +30,9 @@ kubeseal --version
 helm repo add sealed-secrets https://bitnami.github.io/sealed-secrets
 helm repo update
 helm search repo sealed-secrets/sealed-secrets --versions | head -5
-````
+```
 
-````text
+```text
 29.1.3
 kind v0.32.0 go1.26.3 linux/amd64
 Client Version: v1.36.0
@@ -58,7 +58,7 @@ sealed-secrets/sealed-secrets   2.22.0          0.41.2          Helm chart for t
 sealed-secrets/sealed-secrets   2.21.0          0.41.2          Helm chart for the sealed-secrets controller.
 sealed-secrets/sealed-secrets   2.20.0          0.40.0          Helm chart for the sealed-secrets controller.
 sealed-secrets/sealed-secrets   2.19.3          0.39.1          Helm chart for the sealed-secrets controller.
-````
+```
 
 The `argocd` and `kubeseal` CLIs were not installed at first, so I installed them from their official release pages at the pinned versions (v3.5.6 and v0.40.0). Chart 2.20.0 with controller 0.40.0 is in the list, so the pinned version is available. Newer charts exist, but I stayed on the pinned version.
 
@@ -66,15 +66,15 @@ The `argocd` and `kubeseal` CLIs were not installed at first, so I installed the
 
 ### 1.2 Checking the tutor's images (section 8)
 
-````bash
+```bash
 for img in dso202-frontend:1.0 dso202-frontend:1.1 dso202-backend:1.0 dso202-backend:1.1 dso202-db:1.0; do
   echo "== sarojsanyasi/$img"
   docker manifest inspect sarojsanyasi/$img 2>&1 | grep -E '"architecture"|no such manifest|error' | sort -u
 done
 docker images | grep dso202
-````
+```
 
-````text
+```text
 == sarojsanyasi/dso202-frontend:1.0
             "architecture": "arm64",
             "architecture": "unknown",
@@ -91,7 +91,7 @@ no such manifest: docker.io/sarojsanyasi/dso202-backend:1.1
 sarojsanyasi/dso202-backend:1.0     f33c3d8cfe81   238MB   58.6MB
 sarojsanyasi/dso202-db:1.0          47307c628300   423MB    117MB
 sarojsanyasi/dso202-frontend:1.0    c6e7d50ab698   112MB   28.8MB
-````
+```
 
 The published `1.0` images are built for arm64 only, and my laptop is amd64, so they cannot run here. As in Assignments 1 to 3, I use my own amd64 builds of the same `1.0` images, made from the Assignment 1 source code and loaded into the kind nodes. The `1.1` tags needed in Task 7 are not published under this account, which affects Task 7 and is dealt with there.
 
@@ -107,18 +107,18 @@ I created the public repository `dso202-gitops` and committed `.gitignore` (List
 
 In Assignment 2 I did not do the optional RBAC part, so there was no Role or RoleBinding to copy. That file is handled in Task 4.
 
-````bash
+```bash
 git log --oneline --reverse
-````
+```
 
-````text
+```text
 942f409 Adding gitignore
 b140427 Adding chart and cluster files
 4504a81 Updating chart
 6a961ed Updating chart templates
 7993d8d Updating chart templates
 6351245 Adding environment values
-````
+```
 
 ![Files copied](screenshots/task1-03-files-copied.png)
 
@@ -148,13 +148,13 @@ Other changes I made to the Assignment 3 chart, and why:
 
 ### 1.5 Lint and rendered kinds (Task 1, step 6)
 
-````bash
+```bash
 helm lint charts/tasktracker -f environments/dev/values.yaml
 helm lint charts/tasktracker -f environments/staging/values.yaml
 helm template tasktracker charts/tasktracker -f environments/dev/values.yaml | grep '^kind:' | sort | uniq -c
-````
+```
 
-````text
+```text
 ==> Linting charts/tasktracker
 [INFO] Chart.yaml: icon is recommended
 
@@ -167,7 +167,7 @@ helm template tasktracker charts/tasktracker -f environments/dev/values.yaml | g
       3 kind: Deployment
       1 kind: PersistentVolumeClaim
       3 kind: Service
-````
+```
 
 Both environments lint with no errors (the icon line is only information). The chart renders four kinds: ConfigMap, Deployment, PersistentVolumeClaim and Service. This list is used again in Task 3.
 
@@ -179,13 +179,13 @@ Both environments lint with no errors (the icon line is only information). The c
 
 My first attempt failed with the failure mode the brief describes:
 
-````bash
+```bash
 kind get clusters
 kind delete cluster --name dso202
 kind create cluster --name dso202-gitops --config cluster/kind-cluster.yaml
-````
+```
 
-````text
+```text
 No kind clusters found.
 Deleting cluster "dso202" ...
 Creating cluster "dso202-gitops" ...
@@ -193,18 +193,18 @@ Creating cluster "dso202-gitops" ...
  ✗ Preparing nodes 📦 📦 📦
 ...
 docker: Error response from daemon: ports are not available: exposing port TCP 127.0.0.1:30080 -> 127.0.0.1:0: listen tcp4 127.0.0.1:30080: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted.
-````
+```
 
 ![Port 30080 error](screenshots/task1-05-port-30080-error.png)
 
 `kind` said there were no clusters, but something still held port 30080. In Windows PowerShell I found the owner of the port:
 
-````powershell
+```powershell
 Get-NetTCPConnection -LocalPort 30080 | Select-Object LocalAddress, LocalPort, State, OwningProcess
 Get-Process -Id (Get-NetTCPConnection -LocalPort 30080).OwningProcess | Select-Object Id, ProcessName, Path
-````
+```
 
-````text
+```text
 LocalAddress LocalPort  State OwningProcess
 ------------ ---------  ----- -------------
 127.0.0.1        30080 Listen         17180
@@ -212,22 +212,22 @@ LocalAddress LocalPort  State OwningProcess
    Id ProcessName Path
    -- ----------- ----
 17180 wslrelay    C:\Program Files\WSL\wslrelay.exe
-````
+```
 
 ![Port owner on Windows](screenshots/task1-06-port-owner-wslrelay.png)
 
 `wslrelay` only forwards a port from inside WSL to Windows, so I looked inside Ubuntu:
 
-````bash
+```bash
 sudo ss -ltnp | grep 30080
 ps -o pid,cmd -C dockerd
-````
+```
 
-````text
+```text
 LISTEN 0      4096        127.0.0.1:30080      0.0.0.0:*    users:(("docker-proxy",pid=1016,fd=7))
   PID CMD
   319 /usr/bin/dockerd -H fd:// --containerd=/run/containerd/containerd.sock
-````
+```
 
 ![Port owner in WSL](screenshots/task1-07-port-owner-docker-proxy.png)
 
@@ -237,31 +237,31 @@ The cause was two Docker engines on one laptop. Earlier in the semester I had in
 
 I stopped and disabled the old engine inside Ubuntu, so that only Docker Desktop is used from now on:
 
-````bash
+```bash
 sudo systemctl disable --now docker.service docker.socket
 sudo ss -ltnp | grep 30080 || echo "port 30080 is free"
 docker info --format '{{.Name}} | {{.OperatingSystem}}'
-````
+```
 
-````text
+```text
 Removed "/etc/systemd/system/multi-user.target.wants/docker.service".
 Removed "/etc/systemd/system/sockets.target.wants/docker.socket".
 Disabling 'docker.service', but its triggering units are still active:
 docker.socket
 port 30080 is free
 docker-desktop | Docker Desktop
-````
+```
 
 ![Port freed](screenshots/task1-08-port-freed.png)
 
 #### Cluster created
 
-````bash
+```bash
 kind get clusters
 kind create cluster --name dso202-gitops --config cluster/kind-cluster.yaml
-````
+```
 
-````text
+```text
 No kind clusters found.
 Creating cluster "dso202-gitops" ...
  ✓ Ensuring node image (kindest/node:v1.36.1) 🖼
@@ -272,18 +272,18 @@ Creating cluster "dso202-gitops" ...
  ✓ Installing StorageClass 💾
  ✓ Joining worker nodes 🚜
 Set kubectl context to "kind-dso202-gitops"
-````
+```
 
 ![Cluster created](screenshots/task1-09-cluster-created.png)
 
-````bash
+```bash
 kubectl wait --for=condition=Ready nodes --all --timeout=120s
 kubectl config current-context
 kubectl get nodes
 docker ps --filter name=dso202-gitops --format '{{.Names}}   {{.Ports}}'
-````
+```
 
-````text
+```text
 node/control-plane condition met
 node/worker-node-1 condition met
 node/worker-node-2 condition met
@@ -295,7 +295,7 @@ worker-node-2   Ready    <none>          58s   v1.36.1
 dso202-gitops-control-plane   127.0.0.1:30080->30080/tcp, 127.0.0.1:37043->6443/tcp
 dso202-gitops-worker
 dso202-gitops-worker2
-````
+```
 
 The context is `kind-dso202-gitops`, all three nodes are `Ready`, and host port 30080 is mapped on the control plane node, as step 7 requires.
 
