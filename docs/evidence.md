@@ -3552,3 +3552,209 @@ Disadvantages:
 - **The database contents**: they were lost in the rebuild because they are not in Git and not backed up. Production teams use a managed database service or scheduled backups (for example `pg_dump` or volume snapshots) with regularly tested restores.
 - **Accounts and passwords inside Argo CD**: the new installation has a new initial admin password, and the reviewer password from Task 6 is gone, because local account passwords are stored in `argocd-secret`, not in Git. Production teams use single sign on (OIDC through Dex or an identity provider) so that access comes from groups, not local passwords.
 - **The cluster itself and the images on it**: the cluster was created by hand from `cluster/kind-cluster.yaml`, and my images were copied onto the nodes with `kind load`. In production the cluster is created by infrastructure as code, and the images are pushed to a registry that every node can pull from.
+
+---
+
+## Task 10 (Bonus): Chart and Values from Separate Sources
+
+### 10.1 The changed Application
+
+I converted `tasktracker-dev` into a two source Application. The first source renders the chart; the second source has no `path` and only exists so it can be referenced as `$values`. Because `$values` resolves to the root of the referenced source, the values file path is now relative to the repository root (`$values/environments/dev/values.yaml`) instead of relative to the chart directory (`../../environments/dev/values.yaml`). `source` and `sources` cannot appear together, so the old `source` block was replaced, not extended.
+
+```bash
+git --no-pager diff argocd/applications/tasktracker-dev.yaml
+grep -c '^  source:' argocd/applications/tasktracker-dev.yaml
+```
+
+```text
+diff --git a/argocd/applications/tasktracker-dev.yaml b/argocd/applications/tasktracker-dev.yaml
+index 943f7ae..7b0e923 100644
+--- a/argocd/applications/tasktracker-dev.yaml
++++ b/argocd/applications/tasktracker-dev.yaml
+@@ -22,19 +22,23 @@ metadata:
+ spec:
+   project: dso202
+ 
+-  source:
+-    repoURL: https://github.com/Eyemusican/dso202-gitops.git
+-    # Dev tracks a moving reference: every merge to main is deployed.
+-    targetRevision: main
+-    path: charts/tasktracker
+-    helm:
+-      # Fixed release name, so that object names are identical in every
+-      # environment; the namespace is what distinguishes them.
+-      releaseName: tasktracker
+-      # Paths are relative to the chart directory (charts/tasktracker), so two
+-      # levels up reaches the repository root.
+-      valueFiles:
+-        - ../../environments/dev/values.yaml
++  # Task 10: two sources. The first renders the chart; the second has no path
++  # and only exists to be referenced as $values, so the values file path is
++  # now relative to the repository root instead of the chart directory.
++  sources:
++    - repoURL: https://github.com/Eyemusican/dso202-gitops.git
++      # Dev tracks a moving reference: every merge to main is deployed.
++      targetRevision: main
++      path: charts/tasktracker
++      helm:
++        # Fixed release name, so that object names are identical in every
++        # environment; the namespace is what distinguishes them.
++        releaseName: tasktracker
++        valueFiles:
++          - $values/environments/dev/values.yaml
++    - repoURL: https://github.com/Eyemusican/dso202-gitops.git
++      targetRevision: main
++      ref: values
+ 
+   destination:
+     server: https://kubernetes.default.svc
+0
+```
+
+![Task 10 diff](screenshots/task10-01-diff.png)
+
+The complete file after the change:
+
+```yaml
+# =============================================================================
+# File        : argocd/applications/tasktracker-dev.yaml
+# Assignment  : DSO202 Assignment 4
+# Descriptor  : Unit IV 4.3.1 (Application CRDs), 4.3.2 (sync policies),
+#               4.3.3 (health checks); Unit III 3.2 (Helm)
+# Purpose     : Deploys the Task Tracker Helm chart to the dev environment.
+#               Dev follows the tip of main and heals itself automatically.
+# =============================================================================
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: tasktracker-dev
+  namespace: argocd
+  labels:
+    dso202/environment: dev
+  annotations:
+    # Wave 0: after the platform layer (wave -1) is Healthy, which includes the
+    # namespace existing and the sealed credentials having been decrypted.
+    argocd.argoproj.io/sync-wave: "0"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: dso202
+
+  # Task 10: two sources. The first renders the chart; the second has no path
+  # and only exists to be referenced as $values, so the values file path is
+  # now relative to the repository root instead of the chart directory.
+  sources:
+    - repoURL: https://github.com/Eyemusican/dso202-gitops.git
+      # Dev tracks a moving reference: every merge to main is deployed.
+      targetRevision: main
+      path: charts/tasktracker
+      helm:
+        # Fixed release name, so that object names are identical in every
+        # environment; the namespace is what distinguishes them.
+        releaseName: tasktracker
+        valueFiles:
+          - $values/environments/dev/values.yaml
+    - repoURL: https://github.com/Eyemusican/dso202-gitops.git
+      targetRevision: main
+      ref: values
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: dso202-dev
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
+```
+
+### 10.2 Result
+
+I committed the change to `main`. The root Application manages this file, so it updated `tasktracker-dev` by itself:
+
+```bash
+git log --oneline -2
+git commit -q -am "Updating dev app"
+git push -q
+git log --oneline -1
+argocd app get root --refresh > /dev/null
+sleep 15
+date
+argocd app get tasktracker-dev
+kubectl get applications -n argocd
+kubectl get pods -n dso202-dev
+```
+
+```text
+726583a (HEAD -> main, origin/main) Updating task 9 evidence
+a56a2df Adding task 9 evidence
+a8e5d80 (HEAD -> main, origin/main) Updating dev app
+Sat Nov 28 17:29:45 +06 2026
+Name:               argocd/tasktracker-dev
+Project:            dso202
+Server:             https://kubernetes.default.svc
+Namespace:          dso202-dev
+URL:                https://localhost:8080/applications/tasktracker-dev
+Sources:
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           main
+  Path:             charts/tasktracker
+  Helm Values:      $values/environments/dev/values.yaml
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           main
+  Ref:              values
+SyncWindow:         Sync Allowed
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main
+Health Status:      Healthy
+
+GROUP  KIND                   NAMESPACE   NAME                    STATUS     HEALTH   HOOK      MESSAGE
+       ConfigMap              dso202-dev  task-tracker-config     Synced                        configmap/task-tracker-config created
+       PersistentVolumeClaim  dso202-dev  db-pvc                  Synced     Healthy            persistentvolumeclaim/db-pvc created
+       Service                dso202-dev  db-svc                  Synced     Healthy            service/db-svc created
+apps   Deployment             dso202-dev  db-deployment           Synced     Healthy            deployment.apps/db-deployment created
+       Service                dso202-dev  backend-svc             Synced     Healthy            service/backend-svc created
+apps   Deployment             dso202-dev  backend-deployment      Synced     Healthy            deployment.apps/backend-deployment created
+       Service                dso202-dev  frontend-svc            Synced     Healthy            service/frontend-svc created
+apps   Deployment             dso202-dev  frontend-deployment     Synced     Healthy            deployment.apps/frontend-deployment created
+batch  Job                    dso202-dev  tasktracker-smoke-test  Succeeded  Synced   PostSync  Reached expected number of succeeded pods
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   Synced        Healthy
+NAME                                   READY   STATUS      RESTARTS   AGE
+backend-deployment-76f59bf7cd-sb42f    1/1     Running     0          29m
+db-deployment-5779fcdd45-5j2nh         1/1     Running     0          29m
+frontend-deployment-7cff866bcf-bgb52   1/1     Running     0          28m
+tasktracker-smoke-test-ldb8f           0/1     Completed   0          28m
+```
+
+`argocd app get` now lists two sources: the chart with `Helm Values: $values/environments/dev/values.yaml`, and the values source with `Ref: values` and no path. The Application is `Synced` and `Healthy`. The dev Pods kept their names and ages (28 to 29 minutes, from the Task 9 rebuild), and the smoke test is still the one from the rebuild. The two source version renders exactly the same manifests as before, so Argo CD had nothing to change in the cluster. (The `created` messages in the resource table are from the first sync after the rebuild.)
+
+![Two sources](screenshots/task10-02-two-sources.png)
+
+With two sources Argo CD records one revision per source, so the status line shows `Synced to main` without a commit. Both revisions are the current `main`:
+
+```bash
+argocd app get tasktracker-dev -o json | jq -r '.status.sync.revisions[]'
+git rev-parse HEAD
+```
+
+```text
+a8e5d803e1776f3b2298fba6ef96cb94fe9b61f8
+a8e5d803e1776f3b2298fba6ef96cb94fe9b61f8
+a8e5d803e1776f3b2298fba6ef96cb94fe9b61f8
+```
+
+### 10.3 When separating the sources is useful
+
+In this repository both sources point at the same repository and the same `main`, so nothing changes in practice. Separating them becomes useful as soon as the chart and the configuration need to move at different speeds or belong to different people. For example, the chart could be published by the application team and pinned to a release tag, say `targetRevision: v1.2.0` on the first source, while the values come from a separate configuration repository on `main`. Then an operator can change the database pool size or the replica count for dev with a small commit in the configuration repository, without touching or retagging the chart, and a new chart version only reaches an environment when someone changes that one pin. This is also how teams deploy a public chart they do not own (for example from a Helm repository) with their own values file kept in their own Git repository, and it addresses the access problem I described in Q6 (a): the people who may change the chart and the people who may change an environment's settings can be given different repositories.
