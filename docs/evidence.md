@@ -3254,7 +3254,7 @@ kubectl wait --for=condition=Available deployment --all -n argocd --timeout=300s
 kubectl rollout status statefulset/argocd-application-controller -n argocd --timeout=300s
 ```
 
-The terminal output of this step scrolled away before I captured it, so this is the state of the installation I checked afterwards (at 17:10, so the components are 21 minutes old, created at about 16:49):
+The terminal output of this step scrolled away before I captured it, so this is the state of the installation I checked afterwards (at 17:10, so the components are 21 minutes old, created at about 16:49; the screenshot was taken a few minutes later and shows 34m):
 
 ```bash
 kubectl get deploy,statefulset -n argocd
