@@ -2558,3 +2558,551 @@ git log --oneline --graph --decorate -n 15
 The GitOps equivalent is to change the desired state in Git: revert the bad commit on a branch, review it in a pull request, and merge it. Argo CD then pulls the reverted state and the cluster goes back to the old version by itself, like in step 8. The rollback is a normal commit, so it is reviewed, recorded and can itself be undone.
 
 `git revert` is preferred to deleting the commit because it adds a new commit instead of rewriting history. Deleting the bad commit would need a force push to `main`, which changes the history that everyone else and Argo CD already have, can break other people's clones and branches, and removes the record of what went wrong. With a revert the history keeps both the bad change (`378dfca`) and its undo (`bb6ced2`), so anyone can see what was deployed, when, and how it was fixed, which is the "versioned and immutable" principle.
+
+---
+
+## Task 8: Drift Drills
+
+Each drill follows the same order: prediction, action, observation, restore. The watch was always started in a second terminal before the change, so the reaction is captured. Drills 1 and 2 change the cluster with `kubectl` on purpose (the only `kubectl` changes to workloads after bootstrap, as the brief allows). Drills 3 and 4 are commits pushed directly to `main`, as the brief says.
+
+### 8.1 Drill 1: manual scale in dev (self heal)
+
+**Prediction.** Dev has automated sync with self heal, and Git says the backend has 1 replica. If I scale it to 3 with kubectl, Kubernetes will briefly start 2 extra Pods. Argo CD will then see that the live Deployment no longer matches Git, mark the app OutOfSync, and self heal will set it back to 1 within a few seconds. The extra Pods will be terminated, and the app will end up Synced and Healthy again without me doing anything.
+
+**Starting state:**
+
+```bash
+date
+argocd app get tasktracker-dev | sed -n '12,14p'
+kubectl get deployment backend-deployment -n dso202-dev
+grep -A1 '^backend:' environments/dev/values.yaml
+```
+
+```text
+Sat Nov 28 14:52:40 +06 2026
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (79f7240)
+Health Status:      Healthy
+NAME                 READY   UP-TO-DATE   AVAILABLE   AGE
+backend-deployment   1/1     1            1           10h
+backend:
+  replicaCount: 1
+```
+
+![Drill 1 start](screenshots/task8-01-drill1-start.png)
+
+**Action** (watch `kubectl get pods -n dso202-dev -w` already running in a second terminal):
+
+```bash
+date
+kubectl scale deployment backend-deployment -n dso202-dev --replicas=3
+sleep 5
+argocd app get tasktracker-dev | sed -n '12,14p'
+kubectl get deployment backend-deployment -n dso202-dev
+```
+
+```text
+Sat Nov 28 14:53:53 +06 2026
+deployment.apps/backend-deployment scaled
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (79f7240)
+Health Status:      Healthy
+NAME                 READY   UP-TO-DATE   AVAILABLE   AGE
+backend-deployment   1/3     3            1           10h
+```
+
+Five seconds after the scale, Argo CD had not reacted yet. The watch shows what happened next: two new Pods (`jcdlb` and `f4ck6`) started and became ready after 7 seconds, then two backend Pods were terminated (the original `fct2h` and `f4ck6`), and the PostSync smoke test ran again (`8rk7g`), because a self heal is a normal sync and runs the hooks.
+
+![Drill 1 watch](screenshots/task8-02-drill1-watch.png)
+
+**Observation:**
+
+```bash
+date
+argocd app get tasktracker-dev | sed -n '12,14p'
+kubectl get deployment backend-deployment -n dso202-dev
+kubectl get pods -n dso202-dev
+```
+
+```text
+Sat Nov 28 14:55:43 +06 2026
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (ae80af8)
+Health Status:      Healthy
+NAME                 READY   UP-TO-DATE   AVAILABLE   AGE
+backend-deployment   1/1     1            1           10h
+NAME                                   READY   STATUS      RESTARTS      AGE
+backend-deployment-76f59bf7cd-jcdlb    1/1     Running     0             111s
+db-deployment-5779fcdd45-nx55s         1/1     Running     1 (88m ago)   10h
+frontend-deployment-7cff866bcf-9hxwk   1/1     Running     0             59m
+tasktracker-smoke-test-8rk7g           0/1     Completed   0             89s
+```
+
+![Drill 1 restored](screenshots/task8-03-drill1-restored.png)
+
+The events show that Argo CD did this, not Kubernetes on its own:
+
+```bash
+kubectl describe deployment backend-deployment -n dso202-dev | grep -A10 '^Events'
+kubectl get events -n argocd --field-selector involvedObject.name=tasktracker-dev --sort-by=.lastTimestamp | tail -5
+```
+
+```text
+Events:
+  Type    Reason             Age    From                   Message
+  ----    ------             ----   ----                   -------
+  Normal  ScalingReplicaSet  37m    deployment-controller  Scaled up replica set backend-deployment-7c7d9f99b5 from 0 to 1
+  Normal  ScalingReplicaSet  26m    deployment-controller  Scaled down replica set backend-deployment-7c7d9f99b5 from 1 to 0
+  Normal  ScalingReplicaSet  20m    deployment-controller  Scaled up replica set backend-deployment-76f59bf7cd from 0 to 1
+  Normal  ScalingReplicaSet  20m    deployment-controller  Scaled down replica set backend-deployment-6ddcd5958b from 1 to 0
+  Normal  ScalingReplicaSet  2m22s  deployment-controller  Scaled up replica set backend-deployment-76f59bf7cd from 1 to 3
+  Normal  ScalingReplicaSet  2m5s   deployment-controller  Scaled down replica set backend-deployment-76f59bf7cd from 3 to 1
+2m8s        Normal    ResourceUpdated      application/tasktracker-dev   Updated sync status: Synced -> OutOfSync
+2m5s        Normal    ResourceUpdated      application/tasktracker-dev   Updated sync status: OutOfSync -> Synced
+2m5s        Normal    ResourceUpdated      application/tasktracker-dev   Updated health status: Healthy -> Progressing
+2m5s        Normal    ResourceUpdated      application/tasktracker-dev   Updated health status: Progressing -> Healthy
+114s        Normal    OperationCompleted   application/tasktracker-dev   Sync operation to ae80af8b47a9ad35859787a5bbe97a558847a01e succeeded
+```
+
+| Time (ago) | What happened |
+| --- | --- |
+| 2m22s | my `kubectl scale`: 1 to 3 |
+| 2m8s | Argo CD detected the drift: Synced to OutOfSync |
+| 2m5s | self heal scaled back: 3 to 1, OutOfSync to Synced |
+| 114s | sync operation succeeded, then the smoke test ran |
+
+![Drill 1 events](screenshots/task8-04-drill1-events.png)
+
+**Restore.** Nothing to do, self heal had already restored the state from Git about 17 seconds after my change. (The revision moved from `79f7240` to `ae80af8` because Argo CD picked up my Task 7 evidence commit in the same sync; that commit only changed `docs/`.)
+
+**Result.** My prediction held: the change was reverted about 17 seconds later without any action from me, because `tasktracker-dev` has `automated` sync with `selfHeal: true` (Listing 14), so Git is the source of truth and any live change that differs from it is undone.
+
+### 8.2 Drill 2: the same change in staging (manual sync)
+
+**Prediction.** Staging has no automated sync, so nothing will undo my change. After I scale the staging backend to 3, all 3 Pods will stay running. Argo CD will only report the drift: the app will go OutOfSync while staying Healthy, and `argocd app diff` will show `replicas: 1` in Git against 3 live. The drift will only go away when I sync staging by hand, which sets it back to 1.
+
+**Starting state:**
+
+```bash
+date
+argocd app get tasktracker-staging | sed -n '12,14p'
+kubectl get deployment backend-deployment -n dso202-staging
+```
+
+```text
+Sat Nov 28 14:56:54 +06 2026
+Sync Policy:        Manual
+Sync Status:        Synced to v1.2.0 (9748c94)
+Health Status:      Healthy
+NAME                 READY   UP-TO-DATE   AVAILABLE   AGE
+backend-deployment   1/1     1            1           10h
+```
+
+![Drill 2 start](screenshots/task8-05-drill2-start.png)
+
+**Action** (watch `kubectl get pods -n dso202-staging -w` already running):
+
+```bash
+date
+kubectl scale deployment backend-deployment -n dso202-staging --replicas=3
+sleep 60
+argocd app get tasktracker-staging --refresh | sed -n '12,14p'
+kubectl get deployment backend-deployment -n dso202-staging
+```
+
+```text
+Sat Nov 28 14:57:49 +06 2026
+deployment.apps/backend-deployment scaled
+Sync Policy:        Manual
+Sync Status:        OutOfSync from v1.2.0 (9748c94)
+Health Status:      Healthy
+NAME                 READY   UP-TO-DATE   AVAILABLE   AGE
+backend-deployment   3/3     3            3           10h
+```
+
+A full minute later staging still runs 3 backends and is only reported as OutOfSync.
+
+![Drill 2 OutOfSync](screenshots/task8-06-drill2-outofsync.png)
+
+The watch shows the two extra Pods (`hbsfl` and `lr5zx`) reaching Running, and nothing being terminated:
+
+![Drill 2 watch](screenshots/task8-07-drill2-watch.png)
+
+**Observation, the diff:**
+
+```bash
+argocd app diff tasktracker-staging
+```
+
+```text
+===== apps/Deployment dso202-staging/backend-deployment ======
+207c207
+<   replicas: 3
+---
+>   replicas: 1
+```
+
+The `<` line is the live cluster and the `>` line is Git. The replica count is the only difference.
+
+![Drill 2 diff](screenshots/task8-08-drill2-diff.png)
+
+**Restore** with a manual sync:
+
+```bash
+date
+argocd app sync tasktracker-staging > /dev/null
+argocd app get tasktracker-staging | sed -n '12,14p'
+kubectl get deployment backend-deployment -n dso202-staging
+argocd app diff tasktracker-staging; echo "diff exit code: $?"
+```
+
+```text
+Sat Nov 28 15:02:07 +06 2026
+Sync Policy:        Manual
+Sync Status:        Synced to v1.2.0 (9748c94)
+Health Status:      Healthy
+NAME                 READY   UP-TO-DATE   AVAILABLE   AGE
+backend-deployment   1/1     1            1           10h
+diff exit code: 0
+```
+
+![Drill 2 restored](screenshots/task8-09-drill2-restored.png)
+
+The watch shows two backend Pods terminated (the `Error` lines are only those containers shutting down) and the smoke test running again:
+
+![Drill 2 restore watch](screenshots/task8-10-drill2-restore-watch.png)
+
+The smoke test ran twice because I ran the sync command twice, at 15:01:42 and again at 15:02:21. The second sync had nothing left to change, but a PostSync hook runs on every sync:
+
+```bash
+argocd app history tasktracker-staging
+kubectl get events -n argocd --field-selector involvedObject.name=tasktracker-staging --sort-by=.lastTimestamp | tail -8
+```
+
+```text
+SOURCE  https://github.com/Eyemusican/dso202-gitops.git
+ID      DATE                           REVISION
+0       2026-11-28 04:45:44 +0600 +06  v1.0.0 (77d54f5)
+1       2026-11-28 14:11:10 +0600 +06  v1.1.0 (4fdfd44)
+2       2026-11-28 14:41:45 +0600 +06  v1.2.0 (9748c94)
+3       2026-11-28 15:01:42 +0600 +06  v1.2.0 (9748c94)
+4       2026-11-28 15:02:21 +0600 +06  v1.2.0 (9748c94)
+6m19s       Normal   ResourceUpdated      application/tasktracker-staging   Updated health status: Progressing -> Healthy
+2m46s       Normal   OperationStarted     application/tasktracker-staging   admin initiated sync to v1.2.0 (9748c942ae646591982897a4e76d679103696629)
+2m43s       Normal   ResourceUpdated      application/tasktracker-staging   Updated sync status: OutOfSync -> Synced
+2m43s       Normal   ResourceUpdated      application/tasktracker-staging   Updated health status: Healthy -> Progressing
+2m43s       Normal   ResourceUpdated      application/tasktracker-staging   Updated health status: Progressing -> Healthy
+2m33s       Normal   OperationCompleted   application/tasktracker-staging   Sync operation to 9748c942ae646591982897a4e76d679103696629 succeeded
+2m7s        Normal   OperationStarted     application/tasktracker-staging   admin initiated sync to v1.2.0 (9748c942ae646591982897a4e76d679103696629)
+114s        Normal   OperationCompleted   application/tasktracker-staging   Sync operation to 9748c942ae646591982897a4e76d679103696629 succeeded
+```
+
+Both syncs were started by `admin`, so they were mine, and there was no sync between my scale at 14:57 and my first manual sync at 15:01.
+
+![Drill 2 history](screenshots/task8-11-drill2-history.png)
+
+**Result.** My prediction held: staging kept 3 replicas and only reported the drift until I synced it by hand, because `tasktracker-staging` has no `automated` sync policy (Listing 15), so Argo CD detects drift there but never corrects it on its own.
+
+### 8.3 Drill 3: removing a file prunes the object
+
+**Prediction.** `platform-dev` syncs `platform/dev` with automated sync and `prune: true`. When I push the new file, Argo CD will create the `prune-drill` ConfigMap in `dso202-dev`. When I remove the file with `git rm` and push, the ConfigMap will no longer be in Git, so prune will delete it from the cluster without any kubectl command from me.
+
+**Starting state** (watch `kubectl get configmap -n dso202-dev -w` running):
+
+```bash
+date
+argocd app get platform-dev | sed -n '1,14p'
+kubectl get configmap prune-drill -n dso202-dev
+```
+
+```text
+Sat Nov 28 15:07:00 +06 2026
+Name:               argocd/platform-dev
+Project:            platform
+Server:             https://kubernetes.default.svc
+Namespace:          dso202-dev
+URL:                https://localhost:8080/applications/platform-dev
+Source:
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           main
+  Path:             platform/dev
+SyncWindow:         Sync Allowed
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (ae80af8)
+Health Status:      Healthy
+
+Error from server (NotFound): configmaps "prune-drill" not found
+```
+
+![Drill 3 start](screenshots/task8-12-drill3-start.png)
+
+**Action 1: add Listing 16.** I saved Listing 16 as `platform/dev/prune-drill.yaml`, committed and pushed it to `main`. `--refresh` only makes Argo CD read Git now instead of waiting for the next poll.
+
+```bash
+git add platform/dev/prune-drill.yaml
+git commit -q -m "Adding prune drill"
+git push -q
+git log --oneline -1
+argocd app get platform-dev --refresh > /dev/null
+sleep 10
+date
+kubectl get configmap prune-drill -n dso202-dev
+argocd app get platform-dev | sed -n '12,14p'
+```
+
+```text
+7c3c5ea (HEAD -> main, origin/main) Adding prune drill
+Sat Nov 28 15:08:23 +06 2026
+NAME          DATA   AGE
+prune-drill   1      10s
+Sync Status:        Synced to main (7c3c5ea)
+Health Status:      Healthy
+```
+
+![Drill 3 added](screenshots/task8-13-drill3-added.png)
+
+![Drill 3 added watch](screenshots/task8-14-drill3-added-watch.png)
+
+**Action 2: remove the file from Git.**
+
+```bash
+git rm -q platform/dev/prune-drill.yaml
+git commit -q -m "Removing prune drill"
+git push -q
+git log --oneline -2
+argocd app get platform-dev --refresh > /dev/null
+sleep 10
+date
+kubectl get configmap prune-drill -n dso202-dev
+argocd app get platform-dev | sed -n '12,14p'
+```
+
+```text
+fad9eb0 (HEAD -> main, origin/main) Removing prune drill
+7c3c5ea Adding prune drill
+Sat Nov 28 15:12:33 +06 2026
+Error from server (NotFound): configmaps "prune-drill" not found
+Sync Status:        Synced to main (fad9eb0)
+Health Status:      Healthy
+```
+
+![Drill 3 pruned](screenshots/task8-15-drill3-pruned.png)
+
+In the watch, the last two `prune-drill` lines at `4m10s` are the delete event (a plain `-w` prints the object one last time when it is deleted). The ConfigMap lived for 4 minutes 10 seconds, from the first commit until the prune after the second.
+
+![Drill 3 pruned watch](screenshots/task8-16-drill3-pruned-watch.png)
+
+**Restore.** Nothing to restore: the file is gone from Git and the object is gone from the cluster, so the repository is back to where it was before the drill.
+
+**The namespace is protected.** The namespace manifest from Listing 11 (`platform/dev/namespace.yaml`) carries the annotation `argocd.argoproj.io/sync-options: Prune=false`. If that file were deleted from Git, prune would skip the namespace and leave it in the cluster, and Argo CD would only report it as an extra resource that needs pruning. This matters because deleting a namespace deletes everything inside it, including the database PVC and the sealed credentials, so one wrong `git rm` or a bad refactor of the folder could otherwise wipe the whole environment. As the brief says, I did not test this.
+
+**Result.** My prediction held: the ConfigMap was created when the file was added and deleted when the file was removed, without any kubectl from me, because `platform-dev` has `automated` sync with `prune: true` (Listing 10), so Argo CD deletes any object it manages that is no longer in Git.
+
+### 8.4 Drill 4: the project rejects a resource it does not permit
+
+**Prediction.** The `dso202` project only permits Deployment, Service, ConfigMap, PersistentVolumeClaim, Job, ReplicaSet and Pod, and not ResourceQuota. When I push Listing 17 to `main`, dev's automated sync will render the chart with the quota, and Argo CD will refuse the whole sync before applying anything, with a "not permitted in project" message. Dev will show OutOfSync with a sync error, but the running Pods will stay untouched and Healthy. Staging won't be affected at all, because it reads the tag `v1.2.0`, and that commit doesn't contain the file. Reverting the commit will remove the quota from Git, and dev will go back to Synced.
+
+**Starting state** (watch `kubectl get applications -n argocd -w` running):
+
+```bash
+date
+kubectl get applications -n argocd
+grep -A12 'namespaceResourceWhitelist' argocd/projects/dso202.yaml
+```
+
+```text
+Sat Nov 28 15:14:15 +06 2026
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   Synced        Healthy
+  namespaceResourceWhitelist:
+    - group: apps
+      kind: Deployment
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: ConfigMap
+    # Added: the chart keeps the PostgreSQL data in db-pvc (templates/db-pvc.yaml).
+    - group: ""
+      kind: PersistentVolumeClaim
+    - group: batch
+      kind: Job
+    # Added in Task 6: the chart does not render these two kinds; Kubernetes
+```
+
+The list continues with ReplicaSet and Pod (Task 6). ResourceQuota is not in it.
+
+![Drill 4 start](screenshots/task8-17-drill4-start.png)
+
+**Action.** I saved Listing 17 as `charts/tasktracker/templates/drill-quota.yaml`, committed and pushed it to `main`:
+
+```bash
+git add charts/tasktracker/templates/drill-quota.yaml
+git commit -q -m "Adding drill quota"
+git push -q
+git log --oneline -1
+argocd app get tasktracker-dev --refresh > /dev/null
+sleep 15
+date
+argocd app get tasktracker-dev
+```
+
+```text
+8ef2a3e (HEAD -> main, origin/main) Adding drill quota
+Sat Nov 28 15:15:20 +06 2026
+Name:               argocd/tasktracker-dev
+Project:            dso202
+Server:             https://kubernetes.default.svc
+Namespace:          dso202-dev
+URL:                https://localhost:8080/applications/tasktracker-dev
+Source:
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           main
+  Path:             charts/tasktracker
+  Helm Values:      ../../environments/dev/values.yaml
+SyncWindow:         Sync Allowed
+Sync Policy:        Automated (Prune)
+Sync Status:        OutOfSync from main (8ef2a3e)
+Health Status:      Healthy
+
+GROUP  KIND                   NAMESPACE   NAME                    STATUS   HEALTH   HOOK  MESSAGE
+       ResourceQuota          dso202-dev  drill-quota             Unknown  Missing        resource :ResourceQuota is not permitted in project dso202
+       ConfigMap              dso202-dev  task-tracker-config     Synced                  
+       PersistentVolumeClaim  dso202-dev  db-pvc                  Synced   Healthy        
+       Service                dso202-dev  backend-svc             Synced   Healthy        
+       Service                dso202-dev  db-svc                  Synced   Healthy        
+       Service                dso202-dev  frontend-svc            Synced   Healthy        
+apps   Deployment             dso202-dev  backend-deployment      Synced   Healthy        
+apps   Deployment             dso202-dev  db-deployment           Synced   Healthy        
+apps   Deployment             dso202-dev  frontend-deployment     Synced   Healthy        
+batch  Job                    dso202-dev  tasktracker-smoke-test           Healthy        
+```
+
+The exact message is:
+
+```text
+resource :ResourceQuota is not permitted in project dso202
+```
+
+![Drill 4 refused](screenshots/task8-18-drill4-refused.png)
+
+**Observation, staging and the cluster:**
+
+```bash
+date
+kubectl get applications -n argocd
+kubectl get resourcequota drill-quota -n dso202-dev
+argocd app get tasktracker-staging | sed -n '12,14p'
+echo "--- drill-quota.yaml on main:";   git ls-tree --name-only main   charts/tasktracker/templates/ | grep drill
+echo "--- drill-quota.yaml in v1.2.0:"; git ls-tree --name-only v1.2.0 charts/tasktracker/templates/ | grep drill || echo "(not present)"
+```
+
+```text
+Sat Nov 28 15:17:53 +06 2026
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       OutOfSync     Healthy
+tasktracker-staging   Synced        Healthy
+Error from server (NotFound): resourcequotas "drill-quota" not found
+Sync Policy:        Manual
+Sync Status:        Synced to v1.2.0 (9748c94)
+Health Status:      Healthy
+--- drill-quota.yaml on main:
+charts/tasktracker/templates/drill-quota.yaml
+--- drill-quota.yaml in v1.2.0:
+(not present)
+```
+
+The quota was never created, and every existing dev resource kept running. Staging is unaffected for two reasons: it reads the tag `v1.2.0`, which points at a commit that does not contain `drill-quota.yaml`, so for staging nothing changed; and staging has manual sync, so even a change in its revision would not be applied until someone syncs it.
+
+![Drill 4 staging unaffected](screenshots/task8-19-drill4-staging-unaffected.png)
+
+The sync operation itself reported the same message and kept retrying:
+
+```bash
+argocd app get tasktracker-dev -o json | jq -r '.status.operationState | "\(.phase): \(.message)"'
+```
+
+```text
+Running: one or more synchronization tasks are not valid: resource :ResourceQuota is not permitted in project dso202. Retrying attempt #4 at 9:18AM.
+```
+
+(9:18AM is UTC, 15:18 local time.)
+
+![Drill 4 sync error](screenshots/task8-20-drill4-sync-error.png)
+
+The Application watch shows `tasktracker-dev` going from Synced to OutOfSync and staying Healthy, while every other Application stays Synced:
+
+![Drill 4 watch](screenshots/task8-21-drill4-watch.png)
+
+**Restore** by reverting the commit on `main`:
+
+```bash
+git revert --no-edit 8ef2a3e
+git push -q
+git log --oneline -3
+argocd app get tasktracker-dev --refresh > /dev/null
+sleep 20
+date
+argocd app get tasktracker-dev | sed -n '12,14p'
+kubectl get applications -n argocd
+```
+
+```text
+[main 4e1fdb3] Revert "Adding drill quota"
+ Date: Sat Nov 28 15:19:27 2026 +0600
+ 1 file changed, 15 deletions(-)
+ delete mode 100644 charts/tasktracker/templates/drill-quota.yaml
+4e1fdb3 (HEAD -> main, origin/main) Revert "Adding drill quota"
+8ef2a3e Adding drill quota
+fad9eb0 Removing prune drill
+Sat Nov 28 15:19:52 +06 2026
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (4e1fdb3)
+Health Status:      Healthy
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   Synced        Healthy
+```
+
+![Drill 4 reverted](screenshots/task8-22-drill4-reverted.png)
+
+Dev was Synced again as soon as Argo CD read the revert, because the live state already matched Git (the quota had never been created). The old sync operation for `8ef2a3e` was still in its retry backoff at that moment, and later ended as failed:
+
+```bash
+date
+argocd app get tasktracker-dev -o json | jq -r '.status.operationState | "\(.phase) (\(.syncResult.revision // .operation.sync.revision)): \(.message)"'
+argocd app get tasktracker-dev | sed -n '12,14p'
+```
+
+```text
+Sat Nov 28 16:39:46 +06 2026
+Failed (8ef2a3e5146b411af33d8d0cf9eb6d83a717fb88): one or more synchronization tasks are not valid: resource :ResourceQuota is not permitted in project dso202 (retried 5 times).
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (4e1fdb3)
+Health Status:      Healthy
+```
+
+![Drill 4 final](screenshots/task8-24-drill4-final.png)
+
+**Result.** My prediction held: the whole dev sync was refused with the message above, nothing was applied, staging stayed on `v1.2.0`, and the revert brought dev back to Synced, because the `dso202` AppProject only allows the kinds in its `namespaceResourceWhitelist` (Listing 8), and Argo CD checks every rendered resource against the project before it applies any of them.
+
+### 8.5 Summary
+
+| Drill | Change | Setting tested | What happened | Prediction held |
+| --- | --- | --- | --- | --- |
+| 1 | `kubectl scale` dev backend to 3 | `selfHeal: true` | reverted to 1 after about 17 s | yes |
+| 2 | `kubectl scale` staging backend to 3 | manual sync | stayed at 3, OutOfSync, diff, fixed by manual sync | yes |
+| 3 | add then `git rm` a ConfigMap | `prune: true` | created, then deleted from the cluster | yes |
+| 4 | ResourceQuota in the chart | AppProject whitelist | sync refused, dev untouched, staging unaffected, revert restored | yes |
