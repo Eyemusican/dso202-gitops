@@ -1593,3 +1593,968 @@ Argo CD RBAC controls what a person can do through Argo CD itself, in the UI, th
 Kubernetes RBAC controls what a user or ServiceAccount can do directly against the Kubernetes API, for example with `kubectl get pods` in a namespace. It is configured with Role, RoleBinding, ClusterRole and ClusterRoleBinding objects; in my repository that is `platform/<env>/rbac.yaml`, delivered by the platform Applications. The two are separate: Argo CD itself acts on the cluster through its own ServiceAccounts, so a person with only Argo CD rights never needs Kubernetes rights, and someone with `kubectl` rights can bypass Argo CD completely.
 
 If the organisation's identity provider were connected through SSO, the local `reviewer` account would no longer be needed. The rules in `policy.csv` would be written for the groups that the identity provider sends, for example `g, dso202-reviewers, role:dso202-reviewer` together with `p, role:dso202-reviewer, applications, get, dso202/*, allow` and the logs rule for that role. Access would then be managed by adding people to or removing them from the group in the identity provider, instead of creating and deleting local accounts and passwords in Argo CD.
+
+---
+
+## Task 7: A Release, a Faulty Release, and Recovery
+
+### 7.1 The release images
+
+Task 7 needs the frontend and backend images with tag `1.1`. When I started this task they were not on Docker Hub:
+
+```bash
+date
+for img in dso202-frontend dso202-backend; do
+  for tag in 1.0 1.1; do
+    echo "== sarojsanyasi/$img:$tag"
+    docker manifest inspect sarojsanyasi/$img:$tag 2>&1 | grep -E '"architecture"|no such manifest' | sort -u
+  done
+done
+```
+
+```text
+Sat Nov 28 13:37:46 +06 2026
+== sarojsanyasi/dso202-frontend:1.0
+            "architecture": "arm64",
+            "architecture": "unknown",
+== sarojsanyasi/dso202-frontend:1.1
+no such manifest: docker.io/sarojsanyasi/dso202-frontend:1.1
+== sarojsanyasi/dso202-backend:1.0
+            "architecture": "arm64",
+            "architecture": "unknown",
+== sarojsanyasi/dso202-backend:1.1
+no such manifest: docker.io/sarojsanyasi/dso202-backend:1.1
+```
+
+![1.1 images missing](screenshots/task7-01-images-missing.png)
+
+So I built my own `1.1` images from the Assignment 1 source code, in the same way I built my amd64 `1.0` images, and followed the release notes in section 8 of the brief. I worked on a copy in `~/a4-images/`, outside this repository, so the Assignment 1 source stayed unchanged.
+
+**Frontend 1.1:** "The page header displays the release number. No other change."
+
+```bash
+git diff --no-index ~/assignment-1/source/frontend/public/index.html ~/a4-images/frontend/public/index.html
+```
+
+```text
+@@ -23,7 +23,7 @@
+         <h1>Field&nbsp;Log</h1>
+         <span id="statusPill" class="status-pill status-pill--pending">checking backend&hellip;</span>
+       </div>
+-      <p class="subhead">task tracker &mdash; unit i deployment demo</p>
++      <p class="subhead">task tracker &mdash; unit i deployment demo &middot; release 1.1</p>
+       <div class="rule"></div>
+     </header>
+```
+
+![Frontend change](screenshots/task7-02-frontend-change.png)
+
+**Backend 1.1:** "Internal refactoring of configuration loading. The API is unchanged." The release note does not say what the new version needs at start up, and I did not have the tutor's 1.1 source, so I made this change myself to reproduce the faulty release scenario of Part B: the local development defaults are removed, every database setting must be set explicitly, and there is one new setting, `DB_POOL_SIZE`. A missing setting stops the process with a clear log line. The API itself is unchanged.
+
+```bash
+git diff --no-index ~/assignment-1/source/backend/src/db.js ~/a4-images/backend/src/db.js
+```
+
+```text
+@@ -1,13 +1,23 @@
+ const { Pool } = require('pg');
+ 
+-// Every value comes from the environment -- no default points at a real
+-// host, user, or password, only local-dev placeholders for documentation.
++// Release 1.1: configuration loading refactored. The local-dev defaults are
++// gone, so every database setting must now be set explicitly, including the
++// new DB_POOL_SIZE. A missing setting stops the process with a clear message.
++const REQUIRED = ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASSWORD', 'DB_POOL_SIZE'];
++const missing = REQUIRED.filter((name) => !process.env[name]);
++if (missing.length > 0) {
++  console.error(`[config] missing required environment variable(s): ${missing.join(', ')}`);
++  console.error('[config] release 1.1 requires every database setting to be set explicitly');
++  process.exit(1);
++}
++
+ const pool = new Pool({
+-  host: process.env.DB_HOST || 'localhost',
+-  port: Number(process.env.DB_PORT) || 5432,
+-  database: process.env.DB_NAME || 'devdb',
+-  user: process.env.DB_USER || 'devuser',
+-  password: process.env.DB_PASSWORD || 'devpass',
++  host: process.env.DB_HOST,
++  port: Number(process.env.DB_PORT),
++  database: process.env.DB_NAME,
++  user: process.env.DB_USER,
++  password: process.env.DB_PASSWORD,
++  max: Number(process.env.DB_POOL_SIZE),
+ });
+```
+
+![Backend change](screenshots/task7-03-backend-change.png)
+
+Then I built both images and loaded them into the kind nodes:
+
+```bash
+docker build -t sarojsanyasi/dso202-frontend:1.1 frontend
+docker build -t sarojsanyasi/dso202-backend:1.1 backend
+docker image inspect sarojsanyasi/dso202-frontend:1.1 sarojsanyasi/dso202-backend:1.1 --format '{{index .RepoTags 0}}  {{.Architecture}}  {{.Created}}'
+for img in dso202-frontend dso202-backend; do
+  kind load docker-image sarojsanyasi/$img:1.1 --name dso202-gitops
+done
+docker exec dso202-gitops-worker crictl images | grep dso202
+```
+
+```text
+sarojsanyasi/dso202-frontend:1.1  amd64  2026-11-28T07:44:19.8094392Z
+sarojsanyasi/dso202-backend:1.1  amd64  2026-11-28T07:48:02.224746187Z
+Image: "sarojsanyasi/dso202-frontend:1.1" with ID "sha256:9f17018ad346499876711eaeed3c73c3c9d6503eacde15e7f5e6616e952dbe53" not yet present on node "dso202-gitops-control-plane", loading...
+Image: "sarojsanyasi/dso202-frontend:1.1" with ID "sha256:9f17018ad346499876711eaeed3c73c3c9d6503eacde15e7f5e6616e952dbe53" not yet present on node "dso202-gitops-worker", loading...
+Image: "sarojsanyasi/dso202-frontend:1.1" with ID "sha256:9f17018ad346499876711eaeed3c73c3c9d6503eacde15e7f5e6616e952dbe53" not yet present on node "dso202-gitops-worker2", loading...
+Image: "sarojsanyasi/dso202-backend:1.1" with ID "sha256:4439c41e801a3ec2aed7a646ab3d431aed729f97f185f7c46cffe8cdfb0597f6" not yet present on node "dso202-gitops-control-plane", loading...
+Image: "sarojsanyasi/dso202-backend:1.1" with ID "sha256:4439c41e801a3ec2aed7a646ab3d431aed729f97f185f7c46cffe8cdfb0597f6" not yet present on node "dso202-gitops-worker", loading...
+Image: "sarojsanyasi/dso202-backend:1.1" with ID "sha256:4439c41e801a3ec2aed7a646ab3d431aed729f97f185f7c46cffe8cdfb0597f6" not yet present on node "dso202-gitops-worker2", loading...
+docker.io/sarojsanyasi/dso202-backend           1.0                  a79c445588905       58.6MB
+docker.io/sarojsanyasi/dso202-backend           1.1                  96b3d67d780f6       62.2MB
+docker.io/sarojsanyasi/dso202-db                1.0                  f1946bf28a518       117MB
+docker.io/sarojsanyasi/dso202-frontend          1.0                  c3941f0f16274       28.8MB
+docker.io/sarojsanyasi/dso202-frontend          1.1                  b66e32fd8c949       28.8MB
+```
+
+The images were only built and loaded locally; nothing was pushed to Docker Hub. Everything after this point follows Task 7 as written.
+
+![1.1 images built and loaded](screenshots/task7-04-images-built-loaded.png)
+
+### 7.2 Part A: frontend 1.1 in dev (steps 1 and 2)
+
+Every change in Task 7 was made on a branch and merged through a pull request with squash merging, so each pull request is one commit on `main`.
+
+```bash
+git checkout -b release/frontend-1.1
+sed -i '/^frontend:/,/nodePort/ s/tag: "1.0"/tag: "1.1"/' environments/dev/values.yaml environments/staging/values.yaml
+git diff
+git commit -q -am "Updating frontend to 1.1"
+git push -u origin release/frontend-1.1
+```
+
+```text
+diff --git a/environments/dev/values.yaml b/environments/dev/values.yaml
+--- a/environments/dev/values.yaml
++++ b/environments/dev/values.yaml
+@@ -24,6 +24,6 @@ backend:
+ frontend:
+   replicaCount: 1
+   image:
+-    tag: "1.0"
++    tag: "1.1"
+   service:
+     nodePort: 30080
+diff --git a/environments/staging/values.yaml b/environments/staging/values.yaml
+--- a/environments/staging/values.yaml
++++ b/environments/staging/values.yaml
+@@ -24,6 +24,6 @@ backend:
+ frontend:
+   replicaCount: 1
+   image:
+-    tag: "1.0"
++    tag: "1.1"
+   service:
+     nodePort: 30081
+```
+
+![Frontend branch](screenshots/task7-05-frontend-branch.png)
+
+![PR 1 created](screenshots/task7-06-pr1-created.png)
+
+![PR 1 merged](screenshots/task7-07-pr1-merged.png)
+
+```bash
+git checkout main && git pull -q
+git log --oneline -3
+argocd app get tasktracker-dev --refresh > /dev/null
+```
+
+```text
+4fdfd44 (HEAD -> main, origin/main) Updating frontend to 1.1 (#1)
+23e6970 Adding task 6 screenshot
+47400ff Adding task 6 evidence
+```
+
+![main after PR 1](screenshots/task7-08-main-after-pr1.png)
+
+The staging values file changed too, but staging reads tag `v1.0.0`, so only dev deployed the new frontend. The Pod watch shows the rolling update and the smoke test running again:
+
+```bash
+kubectl get pods -n dso202-dev -w
+```
+
+```text
+NAME                                   READY   STATUS      RESTARTS      AGE
+backend-deployment-6ddcd5958b-tk9c7    1/1     Running     1 (23m ago)   9h
+db-deployment-5779fcdd45-nx55s         1/1     Running     1 (23m ago)   9h
+frontend-deployment-569d549cd-gdtpp    1/1     Running     1 (23m ago)   9h
+tasktracker-smoke-test-bbgnv           0/1     Completed   0             9h
+frontend-deployment-7cff866bcf-9hxwk   0/1     Pending     0             0s
+frontend-deployment-7cff866bcf-9hxwk   0/1     Pending     0             0s
+frontend-deployment-7cff866bcf-9hxwk   0/1     ContainerCreating   0             0s
+frontend-deployment-7cff866bcf-9hxwk   0/1     ContainerCreating   0             2s
+frontend-deployment-7cff866bcf-9hxwk   0/1     Running             0             2s
+frontend-deployment-7cff866bcf-9hxwk   1/1     Running             0             8s
+frontend-deployment-7cff866bcf-9hxwk   1/1     Running             0             8s
+frontend-deployment-569d549cd-gdtpp    1/1     Terminating         1 (29m ago)   9h
+frontend-deployment-569d549cd-gdtpp    1/1     Terminating         1 (29m ago)   9h
+tasktracker-smoke-test-bbgnv           0/1     Completed           0             9h
+tasktracker-smoke-test-bbgnv           0/1     Completed           0             9h
+tasktracker-smoke-test-s95lb           0/1     Pending             0             0s
+tasktracker-smoke-test-s95lb           0/1     Pending             0             0s
+tasktracker-smoke-test-s95lb           0/1     ContainerCreating   0             0s
+frontend-deployment-569d549cd-gdtpp    0/1     Completed           1 (29m ago)   9h
+frontend-deployment-569d549cd-gdtpp    0/1     Completed           1 (29m ago)   9h
+frontend-deployment-569d549cd-gdtpp    0/1     Completed           1 (29m ago)   9h
+tasktracker-smoke-test-s95lb           0/1     ContainerCreating   0             2s
+tasktracker-smoke-test-s95lb           1/1     Running             0             4s
+tasktracker-smoke-test-s95lb           0/1     Completed           0             4s
+tasktracker-smoke-test-s95lb           0/1     Completed           0             5s
+tasktracker-smoke-test-s95lb           0/1     Completed           0             5s
+tasktracker-smoke-test-s95lb           0/1     Completed           0             6s
+tasktracker-smoke-test-s95lb           0/1     Completed           0             6s
+```
+
+The new frontend Pod became ready before the old one was stopped, so there was no gap, and the PostSync smoke test ran again and passed.
+
+![Dev frontend rollout](screenshots/task7-09-dev-frontend-rollout.png)
+
+The dev page header at `http://localhost:30080` now ends with "release 1.1" (the badge says backend unreachable only because port 8080 on my laptop was the Argo CD port forward).
+
+![Dev release header](screenshots/task7-10-dev-release-header.png)
+
+```bash
+argocd app get tasktracker-dev | sed -n '1,20p'
+argocd app history tasktracker-dev
+kubectl get deployment frontend-deployment -n dso202-dev -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+```
+
+```text
+Name:               argocd/tasktracker-dev
+Project:            dso202
+Server:             https://kubernetes.default.svc
+Namespace:          dso202-dev
+URL:                https://localhost:8080/applications/tasktracker-dev
+Source:
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           main
+  Path:             charts/tasktracker
+  Helm Values:      ../../environments/dev/values.yaml
+SyncWindow:         Sync Allowed
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (4fdfd44)
+Health Status:      Healthy
+
+GROUP  KIND                   NAMESPACE   NAME                    STATUS     HEALTH   HOOK      MESSAGE
+       ConfigMap              dso202-dev  task-tracker-config     Synced                        configmap/task-tracker-config unchanged
+       PersistentVolumeClaim  dso202-dev  db-pvc                  Synced     Healthy            persistentvolumeclaim/db-pvc unchanged
+       Service                dso202-dev  db-svc                  Synced     Healthy            service/db-svc unchanged
+apps   Deployment             dso202-dev  db-deployment           Synced     Healthy            deployment.apps/db-deployment unchanged
+SOURCE  https://github.com/Eyemusican/dso202-gitops.git
+ID      DATE                           REVISION
+0       2026-11-28 04:30:58 +0600 +06  main (bfc35fc)
+1       2026-11-28 13:56:56 +0600 +06  main (4fdfd44)
+sarojsanyasi/dso202-frontend:1.1
+```
+
+![Dev history](screenshots/task7-11-dev-history.png)
+
+### 7.3 Part A: promotion to staging (step 3)
+
+```bash
+git checkout main && git pull -q
+git tag -a v1.1.0 -m "Release: frontend 1.1"
+git push origin v1.1.0
+git checkout -b promote/staging-v1.1.0
+sed -i 's/^    targetRevision: v1.0.0$/    targetRevision: v1.1.0/' argocd/applications/tasktracker-staging.yaml
+git ls-remote --tags origin | grep v1
+git diff
+git commit -q -am "Promoting staging to v1.1.0"
+git push -u origin promote/staging-v1.1.0
+```
+
+```text
+cc1ac7ba53edcb5e54916831988876471ecac300        refs/tags/v1.0.0
+77d54f53b44ac471ee62d13dc65d42ee7d6b105f        refs/tags/v1.0.0^{}
+af2a8d2c4862b096ddab3e4751849901a9650bca        refs/tags/v1.1.0
+4fdfd44483e0064d920af18ddd97e3fef2af23f7        refs/tags/v1.1.0^{}
+diff --git a/argocd/applications/tasktracker-staging.yaml b/argocd/applications/tasktracker-staging.yaml
+--- a/argocd/applications/tasktracker-staging.yaml
++++ b/argocd/applications/tasktracker-staging.yaml
+@@ -26,7 +26,7 @@ spec:
+     # A tag always resolves to the same commit, so this Application cannot
+     # change meaning until a commit edits this line. Promotion to staging is
+     # therefore a reviewed change to this value, followed by a manual sync.
+-    targetRevision: v1.0.0
++    targetRevision: v1.1.0
+     path: charts/tasktracker
+     helm:
+       releaseName: tasktracker
+```
+
+The tag `v1.1.0` points at `4fdfd44`, the commit that dev had proven.
+
+![Tag and promotion branch](screenshots/task7-12-tag-and-promote-branch.png)
+
+![PR 2 merged](screenshots/task7-13-pr2-merged.png)
+
+After the merge the root updated the staging Application, but staging did not deploy:
+
+```bash
+argocd app get tasktracker-staging | sed -n '7,15p'
+```
+
+```text
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           v1.1.0
+  Path:             charts/tasktracker
+  Helm Values:      ../../environments/staging/values.yaml
+SyncWindow:         Sync Allowed
+Sync Policy:        Manual
+Sync Status:        OutOfSync from v1.1.0 (4fdfd44)
+Health Status:      Healthy
+```
+
+![Staging OutOfSync](screenshots/task7-14-staging-outofsync.png)
+
+The staging page at `http://localhost:8081` still had the old header without the release number:
+
+![Staging old header](screenshots/task7-15-staging-old-header.png)
+
+Then I synchronised staging by hand:
+
+```bash
+argocd app sync tasktracker-staging > /dev/null
+argocd app get tasktracker-staging | sed -n '7,15p'
+argocd app history tasktracker-staging
+kubectl get deployment frontend-deployment -n dso202-staging -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+```
+
+```text
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           v1.1.0
+  Path:             charts/tasktracker
+  Helm Values:      ../../environments/staging/values.yaml
+SyncWindow:         Sync Allowed
+Sync Policy:        Manual
+Sync Status:        Synced to v1.1.0 (4fdfd44)
+Health Status:      Healthy
+
+SOURCE  https://github.com/Eyemusican/dso202-gitops.git
+ID      DATE                           REVISION
+0       2026-11-28 04:45:44 +0600 +06  v1.0.0 (77d54f5)
+1       2026-11-28 14:11:10 +0600 +06  v1.1.0 (4fdfd44)
+sarojsanyasi/dso202-frontend:1.1
+```
+
+![Staging synced](screenshots/task7-16-staging-synced.png)
+
+![Staging new header](screenshots/task7-17-staging-new-header.png)
+
+### 7.4 Part B: the faulty backend release (steps 4 and 5)
+
+```bash
+git checkout -b release/backend-1.1
+sed -i '/^backend:/,/^frontend:/ s/tag: "1.0"/tag: "1.1"/' environments/dev/values.yaml environments/staging/values.yaml
+git commit -q -am "Updating backend to 1.1"
+git push -u origin release/backend-1.1
+git --no-pager diff main -- environments/
+```
+
+```text
+diff --git a/environments/dev/values.yaml b/environments/dev/values.yaml
+--- a/environments/dev/values.yaml
++++ b/environments/dev/values.yaml
+@@ -19,7 +19,7 @@ database:
+ backend:
+   replicaCount: 1
+   image:
+-    tag: "1.0"
++    tag: "1.1"
+ 
+ frontend:
+   replicaCount: 1
+diff --git a/environments/staging/values.yaml b/environments/staging/values.yaml
+--- a/environments/staging/values.yaml
++++ b/environments/staging/values.yaml
+@@ -19,7 +19,7 @@ database:
+ backend:
+   replicaCount: 1
+   image:
+-    tag: "1.0"
++    tag: "1.1"
+ 
+ frontend:
+   replicaCount: 1
+```
+
+![Backend branch](screenshots/task7-18-backend-branch.png)
+
+![PR 3 merged](screenshots/task7-19-pr3-merged.png)
+
+```bash
+git checkout main && git pull -q
+git log --oneline -3
+echo "BAD COMMIT: $(git rev-parse --short HEAD)"
+```
+
+```text
+378dfca (HEAD -> main, origin/main) Updating backend to 1.1 (#3)
+bcd0cf8 Promoting staging to v1.1.0 (#2)
+4fdfd44 (tag: v1.1.0) Updating frontend to 1.1 (#1)
+BAD COMMIT: 378dfca
+```
+
+The bad commit is `378dfca`. Staging was not affected, because it reads tag `v1.1.0`.
+
+![Bad commit](screenshots/task7-20-bad-commit.png)
+
+I then only observed dev and did not intervene:
+
+```bash
+kubectl get pods -n dso202-dev -w
+```
+
+```text
+NAME                                   READY   STATUS      RESTARTS      AGE
+backend-deployment-6ddcd5958b-tk9c7    1/1     Running     1 (48m ago)   9h
+db-deployment-5779fcdd45-nx55s         1/1     Running     1 (48m ago)   9h
+frontend-deployment-7cff866bcf-9hxwk   1/1     Running     0             19m
+tasktracker-smoke-test-s95lb           0/1     Completed   0             19m
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Pending     0             0s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Pending     0             0s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     ContainerCreating   0             0s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     ContainerCreating   0             1s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Running             0             1s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error               0             3s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Running             1 (0s ago)    3s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error               1 (2s ago)    5s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     CrashLoopBackOff    1 (12s ago)   16s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Running             2 (12s ago)   16s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error               2 (13s ago)   17s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     CrashLoopBackOff    2 (29s ago)   46s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Running             3 (29s ago)   46s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error               3 (30s ago)   47s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     CrashLoopBackOff    3 (52s ago)   99s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Running             4 (52s ago)   99s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error               4 (54s ago)   101s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     CrashLoopBackOff    4 (67s ago)   2m48s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Running             5 (83s ago)   3m4s
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error               5 (85s ago)   3m6s
+```
+
+![Backend crash loop](screenshots/task7-21-backend-crashloop.png)
+
+```bash
+date
+kubectl get pods -n dso202-dev
+argocd app get tasktracker-dev | sed -n '12,14p;16,40p'
+kubectl get applications -n argocd
+kubectl get job -n dso202-dev
+curl -s -o /dev/null -w "frontend http://localhost:30080 -> HTTP %{http_code}\n" http://localhost:30080/
+```
+
+```text
+Sat Nov 28 14:23:38 +06 2026
+NAME                                   READY   STATUS             RESTARTS       AGE
+backend-deployment-6ddcd5958b-tk9c7    1/1     Running            1 (56m ago)    9h
+backend-deployment-7c7d9f99b5-r6jq4    0/1     CrashLoopBackOff   5 (2m1s ago)   5m6s
+db-deployment-5779fcdd45-nx55s         1/1     Running            1 (56m ago)    9h
+frontend-deployment-7cff866bcf-9hxwk   1/1     Running            0              26m
+tasktracker-smoke-test-s95lb           0/1     Completed          0              26m
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (378dfca)
+Health Status:      Degraded
+GROUP  KIND                   NAMESPACE   NAME                    STATUS  HEALTH    HOOK  MESSAGE
+       ConfigMap              dso202-dev  task-tracker-config     Synced                  configmap/task-tracker-config unchanged
+       PersistentVolumeClaim  dso202-dev  db-pvc                  Synced  Healthy         persistentvolumeclaim/db-pvc unchanged
+       Service                dso202-dev  db-svc                  Synced  Healthy         service/db-svc unchanged
+apps   Deployment             dso202-dev  db-deployment           Synced  Healthy         deployment.apps/db-deployment unchanged
+       Service                dso202-dev  backend-svc             Synced  Healthy         service/backend-svc unchanged
+apps   Deployment             dso202-dev  backend-deployment      Synced  Degraded        Deployment "backend-deployment" exceeded its progress deadline
+       Service                dso202-dev  frontend-svc            Synced  Healthy         
+apps   Deployment             dso202-dev  frontend-deployment     Synced  Healthy         
+batch  Job                    dso202-dev  tasktracker-smoke-test          Healthy         
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Degraded
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Degraded
+tasktracker-staging   Synced        Healthy
+NAME                     STATUS     COMPLETIONS   DURATION   AGE
+tasktracker-smoke-test   Complete   1/1           6s         26m
+frontend http://localhost:30080 -> HTTP 200
+```
+
+My observations for step 5:
+
+- **New backend Pod** (`7c7d9f99b5-r6jq4`): crash loop, 5 restarts, never ready.
+- **Old backend Pod** (`6ddcd5958b-tk9c7`): still `1/1 Running`. The rolling update does not remove the old Pod until the new one is ready, so dev kept serving on backend 1.0.
+- **Sync status and health:** `tasktracker-dev` is `Synced` to `378dfca` but `Degraded`, because the backend Deployment "exceeded its progress deadline" after 120 seconds (chart contract C6). The root also became `Degraded`, because the Application health check passes the child's health up. Staging stayed `Healthy`.
+- **Smoke test:** it did not run. The Job is still the one from 26 minutes earlier, because a PostSync hook only runs after every resource of the sync is `Healthy`.
+- **Frontend:** it still answered with HTTP 200.
+
+![Observations](screenshots/task7-22-observations.png)
+
+### 7.5 Diagnosis (step 6)
+
+```bash
+kubectl describe pod backend-deployment-7c7d9f99b5-r6jq4 -n dso202-dev | grep -E 'Image:|State:|Reason:|Exit Code:|Ready:|Restart Count:|DB_|BackOff'
+```
+
+```text
+    Image:          sarojsanyasi/dso202-backend:1.1
+    State:          Terminated
+      Reason:       Error
+      Exit Code:    1
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+    Ready:          False
+    Restart Count:  6
+      DB_HOST:      <set to the key 'DB_HOST' of config map 'task-tracker-config'>      Optional: false
+      DB_PORT:      <set to the key 'DB_PORT' of config map 'task-tracker-config'>      Optional: false
+      DB_NAME:      <set to the key 'DB_NAME' of config map 'task-tracker-config'>      Optional: false
+      DB_USER:      <set to the key 'DB_USER' in secret 'tasktracker-credentials'>      Optional: false
+      DB_PASSWORD:  <set to the key 'DB_PASSWORD' in secret 'tasktracker-credentials'>  Optional: false
+  Warning  BackOff    54s (x9 over 6m39s)  kubelet            spec.containers{backend}: Back-off restarting failed container backend in pod backend-deployment-7c7d9f99b5-r6jq4_dso202-dev(8307c30e-9761-46bc-810f-5bab92f610c4)
+```
+
+The container exits by itself with code 1 about one second after it starts. The image is present on the node (it is not a pull problem) and there is no `OOMKilled` (it is not memory). The environment has five `DB_` variables and no `DB_POOL_SIZE`.
+
+![Describe pod](screenshots/task7-23-describe-pod.png)
+
+```bash
+kubectl logs backend-deployment-7c7d9f99b5-r6jq4 -n dso202-dev --previous
+```
+
+```text
+[config] missing required environment variable(s): DB_POOL_SIZE
+[config] release 1.1 requires every database setting to be set explicitly
+```
+
+The exact line that states what the new image requires is `[config] missing required environment variable(s): DB_POOL_SIZE`.
+
+![Pod logs](screenshots/task7-24-pod-logs.png)
+
+### 7.6 Rollback attempt (step 7)
+
+```bash
+argocd app rollback tasktracker-dev
+```
+
+```text
+{"level":"fatal","msg":"rpc error: code = FailedPrecondition desc = rollback cannot be initiated when auto-sync is enabled","time":"2026-11-28T14:26:22+06:00"}
+```
+
+![Rollback refused](screenshots/task7-25-rollback-refused.png)
+
+### 7.7 Recovery through Git (step 8)
+
+PR 3 was squash merged, so a normal `git revert` was enough (no `-m 1`):
+
+```bash
+git checkout -b revert/backend-1.1
+git revert --no-edit 378dfca
+git log --oneline -3
+git --no-pager show --stat --format='%h %s' HEAD
+git --no-pager diff main -- environments/
+git push -u origin revert/backend-1.1
+```
+
+```text
+17cad9b (HEAD -> revert/backend-1.1) Revert "Updating backend to 1.1 (#3)"
+378dfca (origin/main, main) Updating backend to 1.1 (#3)
+bcd0cf8 Promoting staging to v1.1.0 (#2)
+17cad9b Revert "Updating backend to 1.1 (#3)"
+
+ environments/dev/values.yaml     | 2 +-
+ environments/staging/values.yaml | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+diff --git a/environments/dev/values.yaml b/environments/dev/values.yaml
+--- a/environments/dev/values.yaml
++++ b/environments/dev/values.yaml
+@@ -19,7 +19,7 @@ database:
+ backend:
+   replicaCount: 1
+   image:
+-    tag: "1.1"
++    tag: "1.0"
+ 
+ frontend:
+   replicaCount: 1
+diff --git a/environments/staging/values.yaml b/environments/staging/values.yaml
+--- a/environments/staging/values.yaml
++++ b/environments/staging/values.yaml
+@@ -19,7 +19,7 @@ database:
+ backend:
+   replicaCount: 1
+   image:
+-    tag: "1.1"
++    tag: "1.0"
+ 
+ frontend:
+   replicaCount: 1
+```
+
+![Revert branch](screenshots/task7-26-revert-branch.png)
+
+![PR 4 merged](screenshots/task7-27-pr4-merged.png)
+
+```bash
+git checkout main && git pull -q
+git log --oneline -4
+```
+
+```text
+bb6ced2 (HEAD -> main, origin/main) Revert "Updating backend to 1.1 (#3)" (#4)
+378dfca Updating backend to 1.1 (#3)
+bcd0cf8 Promoting staging to v1.1.0 (#2)
+4fdfd44 (tag: v1.1.0) Updating frontend to 1.1 (#1)
+```
+
+The history now contains both the bad commit and its revert.
+
+![main after the revert](screenshots/task7-28-main-after-revert.png)
+
+```bash
+kubectl get pods -n dso202-dev -w
+```
+
+```text
+NAME                                   READY   STATUS             RESTARTS        AGE
+backend-deployment-6ddcd5958b-tk9c7    1/1     Running            1 (60m ago)     9h
+backend-deployment-7c7d9f99b5-r6jq4    0/1     CrashLoopBackOff   6 (3m40s ago)   9m30s
+db-deployment-5779fcdd45-nx55s         1/1     Running            1 (60m ago)     9h
+frontend-deployment-7cff866bcf-9hxwk   1/1     Running            0               31m
+tasktracker-smoke-test-s95lb           0/1     Completed          0               31m
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Running            7 (5m12s ago)   11m
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error              7 (5m14s ago)   11m
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Terminating        7 (5m21s ago)   11m
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Terminating        7 (5m21s ago)   11m
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error              7 (5m22s ago)   11m
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error              7 (5m22s ago)   11m
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error              7 (5m22s ago)   11m
+backend-deployment-7c7d9f99b5-r6jq4    0/1     Error              7 (5m22s ago)   11m
+tasktracker-smoke-test-s95lb           0/1     Completed          0               32m
+tasktracker-smoke-test-s95lb           0/1     Completed          0               32m
+tasktracker-smoke-test-bsfmb           0/1     Pending            0               0s
+tasktracker-smoke-test-bsfmb           0/1     Pending            0               0s
+tasktracker-smoke-test-bsfmb           0/1     ContainerCreating   0               0s
+tasktracker-smoke-test-bsfmb           0/1     ContainerCreating   0               2s
+tasktracker-smoke-test-bsfmb           1/1     Running             0               3s
+tasktracker-smoke-test-bsfmb           0/1     Completed           0               4s
+tasktracker-smoke-test-bsfmb           0/1     Completed           0               5s
+tasktracker-smoke-test-bsfmb           0/1     Completed           0               5s
+tasktracker-smoke-test-bsfmb           0/1     Completed           0               6s
+tasktracker-smoke-test-bsfmb           0/1     Completed           0               6s
+```
+
+The crashing Pod was removed, the old backend Pod kept running the whole time, and the smoke test ran again and passed.
+
+![Dev recovered (watch)](screenshots/task7-29-dev-recovered-watch.png)
+
+```bash
+argocd app get tasktracker-dev | sed -n '12,14p'
+kubectl get applications -n argocd
+kubectl get deployment backend-deployment -n dso202-dev -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+kubectl get pods -n dso202-dev
+argocd app history tasktracker-dev
+```
+
+```text
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (bb6ced2)
+Health Status:      Healthy
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   Synced        Healthy
+sarojsanyasi/dso202-backend:1.0
+NAME                                   READY   STATUS      RESTARTS      AGE
+backend-deployment-6ddcd5958b-tk9c7    1/1     Running     1 (64m ago)   10h
+db-deployment-5779fcdd45-nx55s         1/1     Running     1 (64m ago)   10h
+frontend-deployment-7cff866bcf-9hxwk   1/1     Running     0             35m
+tasktracker-smoke-test-bsfmb           0/1     Completed   0             2m28s
+SOURCE  https://github.com/Eyemusican/dso202-gitops.git
+ID      DATE                           REVISION
+0       2026-11-28 04:30:58 +0600 +06  main (bfc35fc)
+1       2026-11-28 13:56:56 +0600 +06  main (4fdfd44)
+2       2026-11-28 14:29:54 +0600 +06  main (bb6ced2)
+```
+
+Dev is `Healthy` again on the baseline backend `1.0`. The bad commit `378dfca` does not appear in the history at all, because Argo CD only records syncs that completed successfully, and that rollout never became healthy.
+
+![Dev recovered](screenshots/task7-30-dev-recovered.png)
+
+### 7.8 Fix forward (step 9)
+
+I set the backend tag to `1.1` again and supplied the setting the log asked for as a value, through `backend.extraEnv` (chart contract C2), in both values files. No template was changed.
+
+```bash
+git checkout -b fix/backend-1.1-pool-size
+# backend tag back to "1.1" and extraEnv with DB_POOL_SIZE added in both values files
+git --no-pager diff -- environments/
+helm template tasktracker charts/tasktracker -f environments/dev/values.yaml | grep -A1 'name: DB_POOL_SIZE'
+git commit -q -am "Fixing backend 1.1 config"
+git push -u origin fix/backend-1.1-pool-size
+```
+
+```text
+diff --git a/environments/dev/values.yaml b/environments/dev/values.yaml
+--- a/environments/dev/values.yaml
++++ b/environments/dev/values.yaml
+@@ -19,7 +19,13 @@ database:
+ backend:
+   replicaCount: 1
+   image:
+-    tag: "1.0"
++    tag: "1.1"
++  # Backend 1.1 stops at start-up without DB_POOL_SIZE (Task 7 diagnosis:
++  # "[config] missing required environment variable(s): DB_POOL_SIZE").
++  # Supplied as a value through extraEnv (chart contract C2), no template change.
++  extraEnv:
++    - name: DB_POOL_SIZE
++      value: "5"
+ 
+ frontend:
+   replicaCount: 1
+diff --git a/environments/staging/values.yaml b/environments/staging/values.yaml
+--- a/environments/staging/values.yaml
++++ b/environments/staging/values.yaml
+@@ -19,7 +19,13 @@ database:
+ backend:
+   replicaCount: 1
+   image:
+-    tag: "1.0"
++    tag: "1.1"
++  # Backend 1.1 stops at start-up without DB_POOL_SIZE (Task 7 diagnosis:
++  # "[config] missing required environment variable(s): DB_POOL_SIZE").
++  # Supplied as a value through extraEnv (chart contract C2), no template change.
++  extraEnv:
++    - name: DB_POOL_SIZE
++      value: "5"
+ 
+ frontend:
+   replicaCount: 1
+            - name: DB_POOL_SIZE
+              value: "5"
+```
+
+`helm template` shows that the value ends up in the backend container's environment.
+
+![Fix branch](screenshots/task7-31-fix-branch.png)
+
+![PR 5 merged](screenshots/task7-32-pr5-merged.png)
+
+```bash
+git checkout main && git pull -q
+git log --oneline -3
+```
+
+```text
+9748c94 (HEAD -> main, origin/main) Fixing backend 1.1 config (#5)
+bb6ced2 Revert "Updating backend to 1.1 (#3)" (#4)
+378dfca Updating backend to 1.1 (#3)
+```
+
+![main after the fix](screenshots/task7-33-main-after-fix.png)
+
+```bash
+kubectl get pods -n dso202-dev -w
+```
+
+```text
+NAME                                   READY   STATUS      RESTARTS      AGE
+backend-deployment-6ddcd5958b-tk9c7    1/1     Running     1 (66m ago)   10h
+db-deployment-5779fcdd45-nx55s         1/1     Running     1 (66m ago)   10h
+frontend-deployment-7cff866bcf-9hxwk   1/1     Running     0             37m
+tasktracker-smoke-test-bsfmb           0/1     Completed   0             4m14s
+backend-deployment-76f59bf7cd-fct2h    0/1     Pending     0             0s
+backend-deployment-76f59bf7cd-fct2h    0/1     Pending     0             0s
+backend-deployment-76f59bf7cd-fct2h    0/1     ContainerCreating   0             0s
+backend-deployment-76f59bf7cd-fct2h    0/1     ContainerCreating   0             1s
+backend-deployment-76f59bf7cd-fct2h    0/1     Running             0             1s
+backend-deployment-76f59bf7cd-fct2h    1/1     Running             0             7s
+backend-deployment-76f59bf7cd-fct2h    1/1     Running             0             7s
+backend-deployment-6ddcd5958b-tk9c7    1/1     Terminating         1 (68m ago)   10h
+backend-deployment-6ddcd5958b-tk9c7    1/1     Terminating         1 (68m ago)   10h
+tasktracker-smoke-test-bsfmb           0/1     Completed           0             5m50s
+tasktracker-smoke-test-bsfmb           0/1     Completed           0             5m50s
+tasktracker-smoke-test-tjxtv           0/1     Pending             0             0s
+tasktracker-smoke-test-tjxtv           0/1     Pending             0             0s
+tasktracker-smoke-test-tjxtv           0/1     ContainerCreating   0             0s
+tasktracker-smoke-test-tjxtv           0/1     ContainerCreating   0             2s
+tasktracker-smoke-test-tjxtv           1/1     Running             0             3s
+tasktracker-smoke-test-tjxtv           0/1     Completed           0             5s
+tasktracker-smoke-test-tjxtv           0/1     Completed           0             6s
+tasktracker-smoke-test-tjxtv           0/1     Completed           0             6s
+tasktracker-smoke-test-tjxtv           0/1     Completed           0             7s
+backend-deployment-6ddcd5958b-tk9c7    0/1     Error               1 (68m ago)   10h
+backend-deployment-6ddcd5958b-tk9c7    0/1     Error               1 (68m ago)   10h
+backend-deployment-6ddcd5958b-tk9c7    0/1     Error               1 (68m ago)   10h
+backend-deployment-6ddcd5958b-tk9c7    0/1     Error               1 (68m ago)   10h
+```
+
+This time the new backend Pod became ready in 7 seconds, the old Pod was then stopped (the `Error` lines at the end are only the old container being shut down), and the smoke test passed.
+
+![Fix forward watch](screenshots/task7-34-fix-forward-watch.png)
+
+```bash
+argocd app get tasktracker-dev | sed -n '12,14p'
+kubectl get applications -n argocd | grep -E 'NAME|tasktracker|root'
+kubectl get deployment backend-deployment -n dso202-dev -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+kubectl logs deployment/backend-deployment -n dso202-dev
+kubectl logs job/tasktracker-smoke-test -n dso202-dev | cut -c1-120
+```
+
+```text
+Sync Policy:        Automated (Prune)
+Sync Status:        Synced to main (9748c94)
+Health Status:      Healthy
+NAME                  SYNC STATUS   HEALTH STATUS
+root                  Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   Synced        Healthy
+sarojsanyasi/dso202-backend:1.1
+[db] connected
+[server] listening on :8080
+[{"id":1,"title":"Set up kind cluster","description":"Bring up the local cluster from Practical 1","status":"done","crea
+```
+
+![Dev fixed](screenshots/task7-35-dev-fixed.png)
+
+### 7.9 Promotion of the fixed release (step 10)
+
+```bash
+git checkout main && git pull -q
+git tag -a v1.2.0 -m "Release: backend 1.1 with DB_POOL_SIZE"
+git push origin v1.2.0
+git checkout -b promote/staging-v1.2.0
+sed -i 's/^    targetRevision: v1.1.0$/    targetRevision: v1.2.0/' argocd/applications/tasktracker-staging.yaml
+git ls-remote --tags origin | grep -v '\^{}'
+git --no-pager diff
+git commit -q -am "Promoting staging to v1.2.0"
+git push -u origin promote/staging-v1.2.0
+```
+
+```text
+cc1ac7ba53edcb5e54916831988876471ecac300        refs/tags/v1.0.0
+af2a8d2c4862b096ddab3e4751849901a9650bca        refs/tags/v1.1.0
+cee9155f295cd9f579ce1116e94bd4f9caef6928        refs/tags/v1.2.0
+diff --git a/argocd/applications/tasktracker-staging.yaml b/argocd/applications/tasktracker-staging.yaml
+--- a/argocd/applications/tasktracker-staging.yaml
++++ b/argocd/applications/tasktracker-staging.yaml
+@@ -26,7 +26,7 @@ spec:
+     # A tag always resolves to the same commit, so this Application cannot
+     # change meaning until a commit edits this line. Promotion to staging is
+     # therefore a reviewed change to this value, followed by a manual sync.
+-    targetRevision: v1.1.0
++    targetRevision: v1.2.0
+     path: charts/tasktracker
+     helm:
+       releaseName: tasktracker
+```
+
+![Tag v1.2.0 and promotion branch](screenshots/task7-36-tag-v1.2.0-promote.png)
+
+![PR 6 merged](screenshots/task7-37-pr6-merged.png)
+
+```bash
+argocd app get tasktracker-staging | sed -n '7,15p'
+```
+
+```text
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           v1.2.0
+  Path:             charts/tasktracker
+  Helm Values:      ../../environments/staging/values.yaml
+SyncWindow:         Sync Allowed
+Sync Policy:        Manual
+Sync Status:        OutOfSync from v1.2.0 (9748c94)
+Health Status:      Healthy
+```
+
+![Staging OutOfSync on v1.2.0](screenshots/task7-38-staging-outofsync-v1.2.0.png)
+
+```bash
+argocd app sync tasktracker-staging > /dev/null
+argocd app get tasktracker-staging | sed -n '13,15p'
+kubectl get deployment backend-deployment -n dso202-staging -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+kubectl get pods -n dso202-staging
+argocd app history tasktracker-staging
+```
+
+```text
+Sync Status:        Synced to v1.2.0 (9748c94)
+Health Status:      Healthy
+
+sarojsanyasi/dso202-backend:1.1
+NAME                                   READY   STATUS        RESTARTS      AGE
+backend-deployment-6b44979fdb-4z7r2    1/1     Terminating   1 (74m ago)   9h
+backend-deployment-6bc678cb86-9h4qt    1/1     Running       0             18s
+db-deployment-7f5d89fc45-pnb48         1/1     Running       1 (74m ago)   9h
+frontend-deployment-78d878bc79-r9sr8   1/1     Running       0             30m
+tasktracker-smoke-test-whbzz           0/1     Completed     0             9s
+SOURCE  https://github.com/Eyemusican/dso202-gitops.git
+ID      DATE                           REVISION
+0       2026-11-28 04:45:44 +0600 +06  v1.0.0 (77d54f5)
+1       2026-11-28 14:11:10 +0600 +06  v1.1.0 (4fdfd44)
+2       2026-11-28 14:41:45 +0600 +06  v1.2.0 (9748c94)
+```
+
+Staging went from `v1.0.0` to `v1.1.0` to `v1.2.0`. The faulty commit `378dfca` is not in its history, so staging never ran the faulty backend: that commit was never tagged, and staging only follows tags.
+
+![Staging on v1.2.0](screenshots/task7-39-staging-v1.2.0.png)
+
+### 7.10 Pull request list and history
+
+| PR | Title | Merged as |
+| --- | --- | --- |
+| #1 | Release frontend 1.1 | `4fdfd44` (tag `v1.1.0`) |
+| #2 | Promote staging to v1.1.0 | `bcd0cf8` |
+| #3 | Release backend 1.1 | `378dfca` (the bad commit) |
+| #4 | Revert backend 1.1 | `bb6ced2` |
+| #5 | Fix forward backend 1.1 | `9748c94` (tag `v1.2.0`) |
+| #6 | Promote staging to v1.2.0 | `79f7240` |
+
+![Pull request list](screenshots/task7-40-pr-list.png)
+
+```bash
+git log --oneline --graph --decorate -n 15
+```
+
+```text
+* 79f7240 (HEAD -> main, origin/main) Promoting staging to v1.2.0 (#6)
+* 9748c94 (tag: v1.2.0) Fixing backend 1.1 config (#5)
+* bb6ced2 Revert "Updating backend to 1.1 (#3)" (#4)
+* 378dfca Updating backend to 1.1 (#3)
+* bcd0cf8 Promoting staging to v1.1.0 (#2)
+* 4fdfd44 (tag: v1.1.0) Updating frontend to 1.1 (#1)
+* 23e6970 Adding task 6 screenshot
+* 47400ff Adding task 6 evidence
+* d3b3eb4 Updating dso202 project
+* acdfdcd Updating reviewer rbac
+* e9e656f Adding task 5 evidence
+* bfc35fc Adding tasktracker apps
+* 77d54f5 (tag: v1.0.0) Adding smoke test
+* d4d17f7 Adding task 4 evidence
+* 9b8dd31 Updating sealed credentials
+```
+
+![Git log](screenshots/task7-41-git-log.png)
+
+### 7.11 Q5
+
+**Why is `argocd app rollback` refused here, what is the equivalent operation in a GitOps workflow, and why is `git revert` preferred to deleting the bad commit from history?**
+
+`argocd app rollback` deploys an older revision from the Application's history directly to the cluster, without changing Git. With automated sync that cannot last: Argo CD would see that the cluster no longer matches `main` and sync the bad commit straight back. So Argo CD refuses it while auto sync is enabled, which is exactly the message I got: `rollback cannot be initiated when auto-sync is enabled`. The only way to roll back would be to switch off automated sync first, and then Git would no longer describe what is running.
+
+The GitOps equivalent is to change the desired state in Git: revert the bad commit on a branch, review it in a pull request, and merge it. Argo CD then pulls the reverted state and the cluster goes back to the old version by itself, like in step 8. The rollback is a normal commit, so it is reviewed, recorded and can itself be undone.
+
+`git revert` is preferred to deleting the commit because it adds a new commit instead of rewriting history. Deleting the bad commit would need a force push to `main`, which changes the history that everyone else and Argo CD already have, can break other people's clones and branches, and removes the record of what went wrong. With a revert the history keeps both the bad change (`378dfca`) and its undo (`bb6ced2`), so anyone can see what was deployed, when, and how it was fixed, which is the "versioned and immutable" principle.
