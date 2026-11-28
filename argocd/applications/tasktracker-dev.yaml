@@ -22,19 +22,23 @@ metadata:
 spec:
   project: dso202
 
-  source:
-    repoURL: https://github.com/Eyemusican/dso202-gitops.git
-    # Dev tracks a moving reference: every merge to main is deployed.
-    targetRevision: main
-    path: charts/tasktracker
-    helm:
-      # Fixed release name, so that object names are identical in every
-      # environment; the namespace is what distinguishes them.
-      releaseName: tasktracker
-      # Paths are relative to the chart directory (charts/tasktracker), so two
-      # levels up reaches the repository root.
-      valueFiles:
-        - ../../environments/dev/values.yaml
+  # Task 10: two sources. The first renders the chart; the second has no path
+  # and only exists to be referenced as $values, so the values file path is
+  # now relative to the repository root instead of the chart directory.
+  sources:
+    - repoURL: https://github.com/Eyemusican/dso202-gitops.git
+      # Dev tracks a moving reference: every merge to main is deployed.
+      targetRevision: main
+      path: charts/tasktracker
+      helm:
+        # Fixed release name, so that object names are identical in every
+        # environment; the namespace is what distinguishes them.
+        releaseName: tasktracker
+        valueFiles:
+          - $values/environments/dev/values.yaml
+    - repoURL: https://github.com/Eyemusican/dso202-gitops.git
+      targetRevision: main
+      ref: values
 
   destination:
     server: https://kubernetes.default.svc
