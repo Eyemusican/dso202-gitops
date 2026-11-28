@@ -19,7 +19,13 @@ database:
 backend:
   replicaCount: 1
   image:
-    tag: "1.0"
+    tag: "1.1"
+  # Backend 1.1 stops at start-up without DB_POOL_SIZE (Task 7 diagnosis:
+  # "[config] missing required environment variable(s): DB_POOL_SIZE").
+  # Supplied as a value through extraEnv (chart contract C2), no template change.
+  extraEnv:
+    - name: DB_POOL_SIZE
+      value: "5"
 
 frontend:
   replicaCount: 1
