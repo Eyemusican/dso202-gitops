@@ -20,7 +20,7 @@ This repository is the complete desired state of my Task Tracker platform (front
 - Credentials are only stored as SealedSecrets. The plaintext never enters Git.
 - The whole system can be rebuilt from this repository plus one backed up key (proven in Task 9).
 
-All command output and screenshots are in [`docs/evidence.md`](docs/evidence.md), one section per task, with the screenshots in `docs/screenshots/`.
+All command output is in [`docs/evidence.md`](docs/evidence.md), one section per task, and the screenshots are in `docs/screenshots/`.
 
 ## Repository layout
 
@@ -64,7 +64,7 @@ Staging currently runs `v1.2.0`; dev follows `main`.
 
 ## Build from an empty machine
 
-Requires Docker, kind, kubectl, Helm, the `argocd` CLI and `kubeseal` at the versions above, and the sealing key backup in `../dso202-keys/` (outside this repository).
+This needs Docker, kind, kubectl, Helm, the `argocd` CLI and `kubeseal` at the versions above, and the sealing key backup in `../dso202-keys/` (outside this repository).
 
 ```bash
 git clone https://github.com/Eyemusican/dso202-gitops.git
@@ -99,7 +99,7 @@ argocd app sync tasktracker-staging
 ```
 
 - Dev frontend: `http://localhost:30080`
-- Staging frontend: `kubectl port-forward svc/frontend-svc -n dso202-staging 8081:<service port>`, then `http://localhost:8081`
+- Staging frontend: `kubectl port-forward svc/frontend-svc -n dso202-staging 8081:8080`, then `http://localhost:8081`
 
 If the key backup is lost, the controller generates a new key and every SealedSecret in `platform/*/` must be sealed again with `kubeseal` for its own namespace (see Q2).
 
@@ -137,7 +137,7 @@ This removes the cluster and the database contents. The repository and `../dso20
 
 Every deviation is explained where it happens in `docs/evidence.md`. In short:
 
-- Chart contract changes from my Assignment 3 chart (chart renamed `tasktracker`, `existingSecret`, `extraEnv`, readiness probes, `progressDeadlineSeconds: 120`); the smoke test requests and limits raised to 50m and 64Mi because the Assignment 2 LimitRange minimum rejects the Listing 13 values (Tasks 1 and 5).
+- Chart contract changes from my Assignment 3 chart (chart renamed `tasktracker`, `existingSecret`, `extraEnv`, readiness probes, `progressDeadlineSeconds: 120`); the smoke test requests and limits were raised to 50m and 64Mi because the Assignment 2 LimitRange minimum rejects the Listing 13 values (Tasks 1 and 5).
 - The `dso202` whitelist: added PersistentVolumeClaim, removed StatefulSet and ServiceAccount (Task 3), and later added ReplicaSet and Pod so Pods and logs are visible in Argo CD (Task 6).
 - `platform/<env>/rbac.yaml` written new, because Assignment 2 had no RBAC files (Task 4).
 - Own amd64 images, including my own `1.1` builds that follow the release notes in section 8 of the brief (Tasks 1 and 7).
@@ -169,7 +169,7 @@ If the sealing key is lost, every SealedSecret in the repository becomes unreada
 
 `Synced` is about Git: the live objects in the cluster match what the repository says at the target revision. `Healthy` is about whether those objects actually work: the Deployments have their Pods ready, the PVC is bound, the Job succeeded, and so on. Argo CD checks them separately, so an Application can match Git exactly and still not be working yet, or be working fine while it no longer matches Git.
 
-In this task it happened while dev was starting. In the watch in section 5.4, `tasktracker-dev` shows `Synced` with `Progressing` several times:
+In this task it happened while dev was starting. In the watch in section 5.4 (the last lines are in the screenshot), `tasktracker-dev` shows `Synced` with `Progressing` several times:
 
 ```text
 tasktracker-dev       Synced        Progressing
@@ -196,7 +196,7 @@ If the organisation's identity provider were connected through SSO, the local `r
 
 `argocd app rollback` deploys an older revision from the Application's history directly to the cluster, without changing Git. With automated sync that cannot last: Argo CD would see that the cluster no longer matches `main` and sync the bad commit straight back. So Argo CD refuses it while auto sync is enabled, which is exactly the message I got: `rollback cannot be initiated when auto-sync is enabled`. The only way to roll back would be to switch off automated sync first, and then Git would no longer describe what is running.
 
-The GitOps equivalent is to change the desired state in Git: revert the bad commit on a branch, review it in a pull request, and merge it. Argo CD then pulls the reverted state and the cluster goes back to the old version by itself, like in step 8. The rollback is a normal commit, so it is reviewed, recorded and can itself be undone.
+The GitOps equivalent is to change the desired state in Git: revert the bad commit on a branch, review it in a pull request, and merge it. Argo CD then pulls the reverted state and the cluster goes back to the old version by itself, as in step 8. The rollback is a normal commit, so it is reviewed, recorded and can itself be undone.
 
 `git revert` is preferred to deleting the commit because it adds a new commit instead of rewriting history. Deleting the bad commit would need a force push to `main`, which changes the history that everyone else and Argo CD already have, can break other people's clones and branches, and removes the record of what went wrong. With a revert the history keeps both the bad change (`378dfca`) and its undo (`bb6ced2`), so anyone can see what was deployed, when, and how it was fixed, which is the "versioned and immutable" principle.
 

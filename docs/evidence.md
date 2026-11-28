@@ -812,7 +812,7 @@ Both platform Applications are `Synced` and `Healthy`. Argo CD created both name
 
 ### 4.7 Problem found before the history search, and fix
 
-Before running step 7 I noticed a problem. My first credentials used the user name `taskuser`. The Assignment 3 chart I copied in Task 1 (commit `b140427`) still had its class dummy values `taskuser` and `taskpass123` in `values.yaml` and `secret.yaml`. I removed them from the chart in commit `4504a81`, but Git history is permanent, so a search for `taskuser` would find that old commit.
+Before running step 7 I noticed a problem. My first credentials used the same user name as the dummy user from the Assignment 3 chart. The chart I copied in Task 1 still had the dummy user and password from the Assignment 3 chart (commit `b140427`, removed in `4504a81`) in `values.yaml` and `secret.yaml`. Git history is permanent, so a search for that user name would find that old commit.
 
 Nothing was running on these credentials yet, so I generated new ones with user names that have never been in the repository (`tracker_dev` and `tracker_staging`) and new random passwords, sealed them again, and committed the new sealed files:
 
@@ -1136,7 +1136,7 @@ The smoke test Job completed in 13 seconds. Its log is the task list returned by
 
 ### 5.6 CRUD cycle in dev (Task 5, step 4)
 
-The frontend is a static page. At start it writes `BACKEND_URL` into `config.js`, and the browser then calls the backend directly:
+The frontend is a static page. When it starts, it writes `BACKEND_URL` into `config.js`, and the browser then calls the backend directly:
 
 ```bash
 curl -s http://localhost:30080/config.js
@@ -1153,7 +1153,7 @@ window.__CONFIG__ = {
 127.0.0.1    backend-svc
 ```
 
-As in Assignment 1, my Windows hosts file points `backend-svc` at my laptop, so the browser needs the backend on `localhost:8080`. Port 8080 was being used by the Argo CD port forward, so for the test I stopped it for a few minutes, ran `kubectl port-forward svc/backend-svc -n dso202-dev 8080:8080`, and started the Argo CD port forward again afterwards.
+As in Assignment 1, my Windows hosts file points `backend-svc` at my laptop, so the browser needs the backend on `localhost:8080`. Port 8080 was in use by the Argo CD port forward, so for the test I stopped it for a few minutes, ran `kubectl port-forward svc/backend-svc -n dso202-dev 8080:8080`, and started the Argo CD port forward again afterwards.
 
 In the browser at `http://localhost:30080` I did the full cycle: the page read the three tasks from the database (BACKEND + DB ONLINE), I created a task "GitOps test", changed its status from pending to done, and deleted it.
 
@@ -1341,7 +1341,7 @@ I then stopped the Argo CD port forward for a moment and ran `kubectl port-forwa
 
 `Synced` is about Git: the live objects in the cluster match what the repository says at the target revision. `Healthy` is about whether those objects actually work: the Deployments have their Pods ready, the PVC is bound, the Job succeeded, and so on. Argo CD checks them separately, so an Application can match Git exactly and still not be working yet, or be working fine while it no longer matches Git.
 
-In this task it happened while dev was starting. In the watch in section 5.4, `tasktracker-dev` shows `Synced` with `Progressing` several times:
+In this task it happened while dev was starting. In the watch in section 5.4 (the last lines are in the screenshot), `tasktracker-dev` shows `Synced` with `Progressing` several times:
 
 ```text
 tasktracker-dev       Synced        Progressing
@@ -2555,7 +2555,7 @@ git log --oneline --graph --decorate -n 15
 
 `argocd app rollback` deploys an older revision from the Application's history directly to the cluster, without changing Git. With automated sync that cannot last: Argo CD would see that the cluster no longer matches `main` and sync the bad commit straight back. So Argo CD refuses it while auto sync is enabled, which is exactly the message I got: `rollback cannot be initiated when auto-sync is enabled`. The only way to roll back would be to switch off automated sync first, and then Git would no longer describe what is running.
 
-The GitOps equivalent is to change the desired state in Git: revert the bad commit on a branch, review it in a pull request, and merge it. Argo CD then pulls the reverted state and the cluster goes back to the old version by itself, like in step 8. The rollback is a normal commit, so it is reviewed, recorded and can itself be undone.
+The GitOps equivalent is to change the desired state in Git: revert the bad commit on a branch, review it in a pull request, and merge it. Argo CD then pulls the reverted state and the cluster goes back to the old version by itself, as in step 8. The rollback is a normal commit, so it is reviewed, recorded and can itself be undone.
 
 `git revert` is preferred to deleting the commit because it adds a new commit instead of rewriting history. Deleting the bad commit would need a force push to `main`, which changes the history that everyone else and Argo CD already have, can break other people's clones and branches, and removes the record of what went wrong. With a revert the history keeps both the bad change (`378dfca`) and its undo (`bb6ced2`), so anyone can see what was deployed, when, and how it was fixed, which is the "versioned and immutable" principle.
 
@@ -2673,7 +2673,7 @@ Events:
 
 ![Drill 1 events](screenshots/task8-04-drill1-events.png)
 
-**Restore.** Nothing to do, self heal had already restored the state from Git about 17 seconds after my change. (The revision moved from `79f7240` to `ae80af8` because Argo CD picked up my Task 7 evidence commit in the same sync; that commit only changed `docs/`.)
+**Restore.** Nothing to do: self heal had already restored the state from Git about 17 seconds after my change. (The revision moved from `79f7240` to `ae80af8` because Argo CD picked up my Task 7 evidence commit in the same sync; that commit only changed `docs/`.)
 
 **Result.** My prediction held: the change was reverted about 17 seconds later without any action from me, because `tasktracker-dev` has `automated` sync with `selfHeal: true` (Listing 14), so Git is the source of truth and any live change that differs from it is undone.
 
@@ -2720,7 +2720,7 @@ NAME                 READY   UP-TO-DATE   AVAILABLE   AGE
 backend-deployment   3/3     3            3           10h
 ```
 
-A full minute later staging still runs 3 backends and is only reported as OutOfSync.
+A full minute later staging was still running 3 backends and was only reported as OutOfSync.
 
 ![Drill 2 OutOfSync](screenshots/task8-06-drill2-outofsync.png)
 
@@ -3471,7 +3471,7 @@ Then I checked both frontends in the browser. For a moment I gave port 8080 to t
 
 ![Dev frontend after the rebuild](screenshots/task9-13-dev-frontend.png)
 
-For staging I forwarded the staging backend to 8080 and the staging frontend to 8081 (`kubectl port-forward svc/frontend-svc -n dso202-staging 8081:<service port>`), and opened `http://localhost:8081`:
+For staging I forwarded the staging backend to 8080 and the staging frontend to 8081 (`kubectl port-forward svc/frontend-svc -n dso202-staging 8081:8080`), and opened `http://localhost:8081`:
 
 ![Staging frontend after the rebuild](screenshots/task9-14-staging-frontend.png)
 
@@ -3754,6 +3754,10 @@ a8e5d803e1776f3b2298fba6ef96cb94fe9b61f8
 a8e5d803e1776f3b2298fba6ef96cb94fe9b61f8
 a8e5d803e1776f3b2298fba6ef96cb94fe9b61f8
 ```
+
+Screenshot of the revisions output:
+
+![Revisions](screenshots/task10-03-revisions.png)
 
 ### 10.3 When separating the sources is useful
 
