@@ -3106,3 +3106,449 @@ Health Status:      Healthy
 | 2 | `kubectl scale` staging backend to 3 | manual sync | stayed at 3, OutOfSync, diff, fixed by manual sync | yes |
 | 3 | add then `git rm` a ConfigMap | `prune: true` | created, then deleted from the cluster | yes |
 | 4 | ResourceQuota in the chart | AppProject whitelist | sync refused, dev untouched, staging unaffected, revert restored | yes |
+
+---
+
+## Task 9: Rebuild from Git
+
+The goal of this task is to destroy the cluster and rebuild it from this repository plus one backed up key. The database contents are expected to be lost, because application data is not in Git.
+
+### 9.1 Before the rebuild (step 1)
+
+I took a fresh backup of the sealing key with the same command as Task 4 step 2, overwriting the earlier file, and recorded the commit and the Applications:
+
+```bash
+date
+kubectl get secret -n sealed-secrets -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml > ../dso202-keys/sealing-key.backup.yaml
+chmod 600 ../dso202-keys/sealing-key.backup.yaml
+ls -l ../dso202-keys/sealing-key.backup.yaml
+kubectl get secret -n sealed-secrets -l sealedsecrets.bitnami.com/sealed-secrets-key
+git rev-parse HEAD
+git status -s
+kubectl get applications -n argocd
+argocd app get tasktracker-staging | sed -n '7,8p;12,14p'
+```
+
+```text
+Sat Nov 28 16:44:56 +06 2026
+-rw------- 1 tenzin tenzin 7087 Nov 28 16:44 ../dso202-keys/sealing-key.backup.yaml
+NAME                      TYPE                DATA   AGE
+sealed-secrets-key9wn7n   kubernetes.io/tls   2      12h
+d48d9d00b36636a8b419a98c5d183780305df880
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   Synced        Healthy
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           v1.2.0
+Sync Policy:        Manual
+Sync Status:        Synced to v1.2.0 (9748c94)
+Health Status:      Healthy
+```
+
+The key backup is outside the repository (`../dso202-keys/`) and is never committed or shown. Only the file name, size and the key name are printed here.
+
+![Before the rebuild](screenshots/task9-01-before-rebuild.png)
+
+### 9.2 Delete and create the cluster (step 2)
+
+```bash
+date
+kind delete cluster --name dso202-gitops
+kind create cluster --name dso202-gitops --config cluster/kind-cluster.yaml
+date
+kubectl get nodes
+kubectl get ns sealed-secrets argocd 2>&1
+```
+
+```text
+Sat Nov 28 16:45:50 +06 2026
+Deleting cluster "dso202-gitops" ...
+Deleted nodes: ["dso202-gitops-control-plane" "dso202-gitops-worker" "dso202-gitops-worker2"]
+Creating cluster "dso202-gitops" ...
+ ✓ Ensuring node image (kindest/node:v1.36.1) 🖼 
+ ✓ Preparing nodes 📦 📦 📦  
+ ✓ Writing configuration 📜 
+ ✓ Starting control-plane 🕹️ 
+ ✓ Installing CNI 🔌 
+ ✓ Installing StorageClass 💾 
+ ✓ Joining worker nodes 🚜 
+Set kubectl context to "kind-dso202-gitops"
+You can now use your cluster with:
+
+kubectl cluster-info --context kind-dso202-gitops
+
+Have a question, bug, or feature request? Let us know! https://kind.sigs.k8s.io/#community 🙂
+Sat Nov 28 16:46:38 +06 2026
+NAME            STATUS     ROLES           AGE   VERSION
+control-plane   NotReady   control-plane   12s   v1.36.1
+worker-node-1   NotReady   <none>          1s    v1.36.1
+worker-node-2   NotReady   <none>          1s    v1.36.1
+Error from server (NotFound): namespaces "sealed-secrets" not found
+Error from server (NotFound): namespaces "argocd" not found
+```
+
+**Start time: 16:45:50.** The new cluster is completely empty (no `argocd`, no `sealed-secrets`). The nodes were `NotReady` only for the first seconds, while the network plugin started.
+
+![Delete and create](screenshots/task9-02-delete-create.png)
+
+### 9.3 Restore the sealing key before the controller exists (step 3)
+
+```bash
+date
+kubectl get nodes
+kubectl create namespace sealed-secrets
+kubectl apply -f ../dso202-keys/sealing-key.backup.yaml
+kubectl get secret -n sealed-secrets -l sealedsecrets.bitnami.com/sealed-secrets-key
+```
+
+```text
+Sat Nov 28 16:47:24 +06 2026
+NAME            STATUS   ROLES           AGE   VERSION
+control-plane   Ready    control-plane   58s   v1.36.1
+worker-node-1   Ready    <none>          47s   v1.36.1
+worker-node-2   Ready    <none>          47s   v1.36.1
+namespace/sealed-secrets created
+secret/sealed-secrets-key9wn7n created
+NAME                      TYPE                DATA   AGE
+sealed-secrets-key9wn7n   kubernetes.io/tls   2      1s
+```
+
+The backup applied without any `resourceVersion` or `uid` error, and the key has the same name as before the rebuild.
+
+![Key restored](screenshots/task9-03-key-restored.png)
+
+**Loading the images.** My Task Tracker images are my own amd64 builds and only exist in my local Docker (the images on Docker Hub are arm64 only, see Task 1 and Task 7). A new cluster starts with no images, so before the bootstrap I loaded them into the new nodes with `kind load`, in the same way as in Task 1. This only copies images onto the nodes; it does not apply anything to Kubernetes.
+
+```bash
+for img in dso202-frontend:1.0 dso202-frontend:1.1 dso202-backend:1.0 dso202-backend:1.1 dso202-db:1.0; do
+  kind load docker-image sarojsanyasi/$img --name dso202-gitops
+done
+docker exec dso202-gitops-worker crictl images | grep dso202
+date
+```
+
+```text
+docker.io/sarojsanyasi/dso202-backend           1.0                  a79c445588905       58.6MB
+docker.io/sarojsanyasi/dso202-backend           1.1                  96b3d67d780f6       62.2MB
+docker.io/sarojsanyasi/dso202-db                1.0                  f1946bf28a518       117MB
+docker.io/sarojsanyasi/dso202-frontend          1.0                  c3941f0f16274       28.8MB
+docker.io/sarojsanyasi/dso202-frontend          1.1                  b66e32fd8c949       28.8MB
+Sat Nov 28 16:48:49 +06 2026
+```
+
+(The `kind load` lines before this, one per image and node, are cut here.)
+
+![Images loaded](screenshots/task9-04-images-loaded.png)
+
+### 9.4 Bootstrap again (step 4)
+
+I ran the two bootstrap steps exactly as in Task 2 and Task 3, and nothing else by hand:
+
+```bash
+kubectl apply -k bootstrap/argocd --server-side --force-conflicts
+kubectl wait --for=condition=Available deployment --all -n argocd --timeout=300s
+kubectl rollout status statefulset/argocd-application-controller -n argocd --timeout=300s
+```
+
+The terminal output of this step scrolled away before I captured it, so this is the state of the installation I checked afterwards (at 17:10, so the components are 21 minutes old, created at about 16:49):
+
+```bash
+kubectl get deploy,statefulset -n argocd
+argocd version --short
+```
+
+```text
+NAME                                               READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/argocd-applicationset-controller   1/1     1            1           21m
+deployment.apps/argocd-dex-server                  1/1     1            1           21m
+deployment.apps/argocd-notifications-controller    1/1     1            1           21m
+deployment.apps/argocd-redis                       1/1     1            1           21m
+deployment.apps/argocd-repo-server                 1/1     1            1           21m
+deployment.apps/argocd-server                      1/1     1            1           21m
+
+NAME                                             READY   AGE
+statefulset.apps/argocd-application-controller   1/1     21m
+argocd: v3.5.6+c2b1e30
+argocd-server: v3.5.6
+```
+
+![Bootstrap](screenshots/task9-05-bootstrap.png)
+
+Then the root, with the watch of step 5 already running in a second terminal:
+
+```bash
+date
+kubectl apply -f bootstrap/root
+```
+
+```text
+Sat Nov 28 16:54:24 +06 2026
+appproject.argoproj.io/platform created
+Warning: metadata.finalizers: "resources-finalizer.argocd.argoproj.io": prefer a domain-qualified finalizer name including a path (/) to avoid accidental conflicts with other finalizer writers
+application.argoproj.io/root created
+```
+
+![Root applied](screenshots/task9-06-root-applied.png)
+
+### 9.5 Wave order (step 5)
+
+I added a timestamp to every line of the watch:
+
+```bash
+kubectl get applications -n argocd -w | while read l; do echo "$(date +%T)  $l"; done
+```
+
+**A network problem first.** For the first 5.5 minutes the root stayed `Unknown`. The repo server could not download the repository from GitHub in time:
+
+```text
+ComparisonError: Failed to load target state: failed to generate manifest for source 1 of 1: rpc error: code = DeadlineExceeded desc = context deadline exceeded
+```
+
+```text
+{"execID":"252e3","level":"error","msg":"`git fetch origin --tags --force --prune` failed timeout after 1m30s","time":"2026-11-28T10:57:22Z"}
+```
+
+A `git clone` of the same repository on my laptop also hung, so the cause was my internet connection at that moment, not the cluster. I switched to another connection (the laptop clone then took 9.7 seconds) and asked Argo CD to read Git again with `kubectl annotate application root -n argocd argocd.argoproj.io/refresh=hard --overwrite`, which only triggers a refresh and changes no workload. From then on everything ran by itself.
+
+![Wave order, part 1](screenshots/task9-07-wave-order-1.png)
+
+![Wave order, part 2](screenshots/task9-08-wave-order-2.png)
+
+The order from the watch:
+
+| Time | Event |
+| --- | --- |
+| 16:54:24 | root applied |
+| 16:55:24 to 17:00:00 | root `Unknown` (Git fetch timing out, see above) |
+| 17:00:00 | root reads Git, `OutOfSync` |
+| 17:00:03 | `sealed-secrets` appears (wave -2) |
+| 17:00:08 | `sealed-secrets` Synced; `platform-dev` and `platform-staging` appear (wave -1) |
+| 17:00:20 | `platform-dev`, `platform-staging` and `sealed-secrets` Synced and **Healthy**; `tasktracker-dev` and `tasktracker-staging` appear (wave 0) |
+| 17:00:21 | `tasktracker-staging` OutOfSync / Missing (manual, waits for me) |
+| 17:00:56 | `tasktracker-dev` Synced and **Healthy**, root Healthy |
+
+The `dso202` AppProject (wave -3) is not an Application, so it does not show in this watch; it was created by the root at the start (see 9.6). The platform Applications only became Healthy because the controller could decrypt the SealedSecrets with the restored key, which proves the restore. Once Argo CD could read Git, it took **56 seconds** from the root to a Healthy dev. As in Task 5, the root showed Healthy while staging was still unsynchronised, instead of `Progressing` as the brief expects.
+
+### 9.6 Sign in again and synchronise staging (step 6)
+
+First a check of dev and the projects:
+
+```bash
+date
+curl -s -o /dev/null -w "dev frontend http://localhost:30080 -> HTTP %{http_code}\n" http://localhost:30080/
+kubectl get appproject -n argocd
+kubectl get applications -n argocd
+```
+
+```text
+Sat Nov 28 17:02:08 +06 2026
+dev frontend http://localhost:30080 -> HTTP 200
+NAME       AGE
+default    10m
+dso202     2m7s
+platform   7m44s
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   OutOfSync     Missing
+```
+
+![Dev working](screenshots/task9-09-dev-working.png)
+
+I started the Argo CD port forward again (`kubectl port-forward svc/argocd-server -n argocd 8080:443`) and logged in with the new initial admin password. I passed the output of `argocd admin initial-password` straight into the login, so the password is never printed:
+
+```bash
+argocd login localhost:8080 --username admin --password "$(argocd admin initial-password -n argocd | head -1)" --insecure
+argocd app sync tasktracker-staging > /dev/null
+argocd app get tasktracker-staging | sed -n '7,8p;12,14p'
+kubectl get applications -n argocd
+date
+```
+
+```text
+'admin:login' logged in successfully
+Context 'localhost:8080' updated
+- Repo:             https://github.com/Eyemusican/dso202-gitops.git
+  Target:           v1.2.0
+Sync Policy:        Manual
+Sync Status:        Synced to v1.2.0 (9748c94)
+Health Status:      Healthy
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   Synced        Healthy
+Sat Nov 28 17:03:30 +06 2026
+```
+
+Staging is on `v1.2.0 (9748c94)`, the same tag and commit as before the rebuild.
+
+![Login and staging synced](screenshots/task9-10-login-staging-synced.png)
+
+### 9.7 Verify both environments (step 7)
+
+```bash
+date
+kubectl get pods -n dso202-dev
+kubectl get pods -n dso202-staging
+for ns in dso202-dev dso202-staging; do
+  echo "== $ns: $(kubectl get deploy frontend-deployment backend-deployment -n $ns -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].image}  {end}')"
+  echo "   smoke test: $(kubectl get job tasktracker-smoke-test -n $ns -o jsonpath='{.status.succeeded}') succeeded"
+  kubectl logs job/tasktracker-smoke-test -n $ns | cut -c1-100
+done
+```
+
+```text
+Sat Nov 28 17:04:51 +06 2026
+NAME                                   READY   STATUS      RESTARTS   AGE
+backend-deployment-76f59bf7cd-sb42f    1/1     Running     0          4m12s
+db-deployment-5779fcdd45-5j2nh         1/1     Running     0          4m29s
+frontend-deployment-7cff866bcf-bgb52   1/1     Running     0          4m1s
+tasktracker-smoke-test-ldb8f           0/1     Completed   0          3m55s
+NAME                                   READY   STATUS      RESTARTS   AGE
+backend-deployment-6bc678cb86-dhwhk    1/1     Running     0          111s
+db-deployment-7f5d89fc45-qlf9s         1/1     Running     0          2m6s
+frontend-deployment-78d878bc79-wf5w5   1/1     Running     0          104s
+tasktracker-smoke-test-th8bz           0/1     Completed   0          97s
+== dso202-dev: sarojsanyasi/dso202-frontend:1.1  sarojsanyasi/dso202-backend:1.1  
+   smoke test: 1 succeeded
+[{"id":1,"title":"Set up kind cluster","description":"Bring up the local cluster from Practical 1","
+== dso202-staging: sarojsanyasi/dso202-frontend:1.1  sarojsanyasi/dso202-backend:1.1  
+   smoke test: 1 succeeded
+[{"id":1,"title":"Set up kind cluster","description":"Bring up the local cluster from Practical 1","
+```
+
+Both environments run the same releases as before the rebuild, and both smoke tests passed.
+
+![Both environments verified](screenshots/task9-11-both-envs-verified.png)
+
+**One task in each environment.** The browser frontend reaches the backend on port 8080, which was in use by the Argo CD port forward, so I created the tasks through the API with a port forward to each backend on a free port:
+
+```bash
+date
+kubectl port-forward svc/backend-svc -n dso202-dev     18080:8080 > /dev/null 2>&1 &
+kubectl port-forward svc/backend-svc -n dso202-staging 18081:8080 > /dev/null 2>&1 &
+sleep 3
+curl -s -X POST localhost:18080/api/tasks -H 'Content-Type: application/json' -d '{"title":"Rebuilt dev from Git","description":"Task 9: created after the cluster rebuild"}'; echo
+curl -s -X POST localhost:18081/api/tasks -H 'Content-Type: application/json' -d '{"title":"Rebuilt staging from Git","description":"Task 9: created after the cluster rebuild"}'; echo
+echo "== dev tasks:";     curl -s localhost:18080/api/tasks | grep -o '"title":"[^"]*"'
+echo "== staging tasks:"; curl -s localhost:18081/api/tasks | grep -o '"title":"[^"]*"'
+kill %1 %2
+```
+
+```text
+Sat Nov 28 17:05:33 +06 2026
+[1] 49014
+[2] 49015
+{"id":4,"title":"Rebuilt dev from Git","description":"Task 9: created after the cluster rebuild","status":"pending","created_at":"2026-11-28T11:05:36.145Z"}
+{"id":4,"title":"Rebuilt staging from Git","description":"Task 9: created after the cluster rebuild","status":"pending","created_at":"2026-11-28T11:05:36.204Z"}
+== dev tasks:
+"title":"Set up kind cluster"
+"title":"Write namespace manifest"
+"title":"Wire ConfigMap and Secret"
+"title":"Rebuilt dev from Git"
+== staging tasks:
+"title":"Set up kind cluster"
+"title":"Write namespace manifest"
+"title":"Wire ConfigMap and Secret"
+"title":"Rebuilt staging from Git"
+```
+
+Each database only has the three starter rows from the database image plus its own new task. Everything else that was in the databases before the rebuild is gone, as the brief expects, and the two environments have separate databases.
+
+![Tasks created](screenshots/task9-12-tasks-created.png)
+
+Then I checked both frontends in the browser. For a moment I gave port 8080 to the backend instead of Argo CD (`kubectl port-forward svc/backend-svc -n dso202-dev 8080:8080`), and opened the dev frontend at `http://localhost:30080`:
+
+![Dev frontend after the rebuild](screenshots/task9-13-dev-frontend.png)
+
+For staging I forwarded the staging backend to 8080 and the staging frontend to 8081 (`kubectl port-forward svc/frontend-svc -n dso202-staging 8081:<service port>`), and opened `http://localhost:8081`:
+
+![Staging frontend after the rebuild](screenshots/task9-14-staging-frontend.png)
+
+Both pages show release 1.1, "BACKEND + DB ONLINE", and the task I created in that environment. Afterwards I started the Argo CD port forward again.
+
+### 9.8 Fresh key backup and end state (step 8)
+
+```bash
+date
+kubectl get secret -n sealed-secrets -l sealedsecrets.bitnami.com/sealed-secrets-key
+kubectl get pods -n sealed-secrets
+kubectl get secret -n sealed-secrets -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml > ../dso202-keys/sealing-key.backup.yaml
+chmod 600 ../dso202-keys/sealing-key.backup.yaml
+ls -l ../dso202-keys/sealing-key.backup.yaml
+kubectl get applications -n argocd
+git rev-parse HEAD
+date
+```
+
+```text
+Sat Nov 28 17:09:42 +06 2026
+NAME                      TYPE                DATA   AGE
+sealed-secrets-key9wn7n   kubernetes.io/tls   2      22m
+NAME                                        READY   STATUS    RESTARTS   AGE
+sealed-secrets-controller-8b5ffdf69-7m8tr   1/1     Running   0          9m35s
+-rw------- 1 tenzin tenzin 14199 Nov 28 17:09 ../dso202-keys/sealing-key.backup.yaml
+NAME                  SYNC STATUS   HEALTH STATUS
+platform-dev          Synced        Healthy
+platform-staging      Synced        Healthy
+root                  Synced        Healthy
+sealed-secrets        Synced        Healthy
+tasktracker-dev       Synced        Healthy
+tasktracker-staging   Synced        Healthy
+d48d9d00b36636a8b419a98c5d183780305df880
+Sat Nov 28 17:09:43 +06 2026
+```
+
+**End time: 17:09:43.** There is still only one key, `sealed-secrets-key9wn7n`, created by my restore 22 minutes earlier; the controller started about 12 minutes after it and used it instead of generating its own. The backup is larger than before (14199 bytes instead of 7087) because `kubectl apply` added a `last-applied-configuration` annotation to the restored Secret, which repeats its content; it is still the same single key. `HEAD` is the same commit as before the rebuild, and every Application is Synced and Healthy.
+
+![Final backup and end state](screenshots/task9-15-final-backup.png)
+
+### 9.9 Elapsed time
+
+| Step | Time |
+| --- | --- |
+| Start (`kind delete`, then `kind create`) | 16:45:50 |
+| Cluster created | 16:46:38 |
+| Key restored | 16:47:24 |
+| Images loaded | 16:48:49 |
+| Root applied | 16:54:24 |
+| Root could read Git (network problem solved) | 17:00:00 |
+| `tasktracker-dev` Healthy | 17:00:56 |
+| Dev frontend checked, HTTP 200 | 17:02:08 |
+| Staging synchronised | 17:03:30 |
+| Fresh key backup, end | 17:09:43 |
+
+**Total time from `kind create cluster` to a working dev frontend: about 16 minutes** (16:45:50 to 17:02:08). About 5.5 minutes of this were the stalled Git fetch on my slow connection (16:54:24 to 17:00:00); without it the rebuild would have taken about 11 minutes. Everything from Argo CD reading Git to a Healthy dev took less than one minute.
+
+### 9.10 Q6
+
+**(a) This assignment keeps the chart and the environment configuration in one repository. The Argo CD best practices guidance recommends separating configuration from application source code. State two advantages and two disadvantages of the single repository for this project.**
+
+Advantages:
+
+1. **A change to the chart and the values that go with it is one commit.** In Task 7 the fix forward needed the chart's `extraEnv` (contract C2) and the new `DB_POOL_SIZE` value to fit together. With one repository, one pull request and one tag (`v1.2.0`) contain both, so staging gets a chart and a configuration that were tested together in dev, and the tag can never point at a chart that does not match its values.
+2. **It is simple for a small project.** One repository, one set of Argo CD credentials, one history and one place to look. Task 9 needed only this one repository and the key to rebuild everything, and a reviewer can read the whole system in one place.
+
+Disadvantages:
+
+1. **Every commit touches the deployment pipeline.** Argo CD watches the same repository for every Application, so even commits that only change `docs/` cause a refresh and can start a sync of dev. In Task 8 Drill 1 the self heal also synced my evidence commit `ae80af8`, which only changed `docs/`, and the PostSync smoke test ran again. With a separate configuration repository, documentation and chart work would not touch the deployed environments.
+2. **Access cannot be separated.** Anyone who can merge a chart change can also change the staging pin or the environment values, and vice versa. In a real team the developers who own the chart and the operators who approve promotions usually need different permissions, which is much easier with two repositories. The tags also mix both: a promotion that only changes configuration still needs a new tag that includes the whole chart.
+
+**(b) After the rebuild, list everything that is not under GitOps control and, in one sentence each, how a production team usually handles it.**
+
+- **The bootstrap layer** (the Argo CD installation in `bootstrap/argocd`, with its `argocd-cm` and `argocd-rbac-cm` patches): the files are in Git, but I applied them by hand with `kubectl apply -k`, and nothing corrects them if they drift. A production team usually installs Argo CD with infrastructure as code (for example Terraform or a cluster provisioning pipeline) and then lets Argo CD manage its own installation as an Application.
+- **The root Application and the `platform` AppProject** (`bootstrap/root`): also applied by hand, and if someone deleted the root nothing would recreate it. Production teams create this one entry point in the same provisioning step as the cluster, so a new cluster comes up already pointing at the repository.
+- **The sealing key**: it lives only in my backup file outside Git, and if it is lost every SealedSecret in the repository becomes useless. Production teams keep it in a secret manager or vault (for example HashiCorp Vault or a cloud secret manager) with restricted access and a rotation plan, or avoid the problem by using an external secrets operator that reads secrets from that store.
+- **The database contents**: they were lost in the rebuild because they are not in Git and not backed up. Production teams use a managed database service or scheduled backups (for example `pg_dump` or volume snapshots) with regularly tested restores.
+- **Accounts and passwords inside Argo CD**: the new installation has a new initial admin password, and the reviewer password from Task 6 is gone, because local account passwords are stored in `argocd-secret`, not in Git. Production teams use single sign on (OIDC through Dex or an identity provider) so that access comes from groups, not local passwords.
+- **The cluster itself and the images on it**: the cluster was created by hand from `cluster/kind-cluster.yaml`, and my images were copied onto the nodes with `kind load`. In production the cluster is created by infrastructure as code, and the images are pushed to a registry that every node can pull from.
